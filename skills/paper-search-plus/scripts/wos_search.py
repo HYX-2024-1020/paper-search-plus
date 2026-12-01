@@ -1,6 +1,7 @@
 """Search WoS Core Collection using a dedicated Playwright browser profile."""
 from wos_delivery import deliver
 from cnki.foreground import bring_to_front
+from cnki.quality import observed_order
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -72,6 +73,14 @@ class SearchRow(BaseModel):
     operator: Literal["AND", "OR", "NOT"] = "AND"
 
 
+def response_failure(response):
+    if response and response.status == 429:
+        return {"status": "rate_limited", "retry_after": response.headers.get("retry-after")}
+    if response and response.status == 403:
+        return {"status": "access_denied"}
+    return None
+
+
 SORT_LABELS = {
     "relevance": "Relevance",
     "time": "Date: newest first",
@@ -99,7 +108,7 @@ async def _record_metadata(page, record):
     await page.get_by_text("Citation Network", exact=True).first.wait_for(timeout=15000)
     body = (await page.locator("body").inner_text()).replace("\r", "")
     def field(label):
-        match = re.search(r"(?m)^" + label + r"\s*([^\n]+)", body)
+        match = re.search(r"(?m)^" + label + r"(?:[ \t:]+|\n)([^\n]+)", body)
         return match[1].strip() if match else None
 
     date = field("Published")
@@ -107,14 +116,21 @@ async def _record_metadata(page, record):
     authors = re.search(r"(?ms)^By\s+(?:Are you this author\?\s+)?(.+?)\n(?:Edited by|Book Group Author|View Web of Science|Source)\b", body)
     doi = re.search(r"(?m)^DOI\s*(10\.\d+/\S+)", body)
     abstract = re.search(r"(?ms)^Abstract\s*\n(.+?)(?=\n(?:Keywords|Author Information|Categories|Funding|Citation Network|Document Information)\b|\Z)", body)
+    year = re.search(r"\b(?:19|20)\d{2}\b", date or "")
     record.update({
         "authors": authors[1].strip().split("\n")[0] if authors else None,
-        "publication_date": date,
-        "year": int(m[0]) if date and (m := re.search(r"\b(?:19|20)\d{2}\b", date)) else None,
+        "publication_date": date or record.get("publication_date"),
+        "year": int(year[0]) if year else record.get("year"),
+        "year_evidence": "record_published" if year else "result_card",
         "journal": field("Source"),
         "document_type": field("Document Type"),
+        "source_index": field("Web of Science Index"),
+        "volume": field("Volume"),
+        "issue": field("Issue"),
+        "pages": field("Pages"),
+        "article_number": field("Article Number"),
         "doi": doi[1] if doi else None,
-        "citations": int(citations[1].replace(",", "")) if citations else None,
+        "citations": int(citations[1].replace(",", "")) if citations else record.get("citations"),
         "citation_scope": "WOSCC",
         "abstract": abstract[1].strip() if abstract else None,
     })
@@ -127,7 +143,8 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
                      full_text: bool = False, collection_name: str | None = None,
                      rows: list[SearchRow] | None = None,
                      sort_by: Literal["relevance", "time", "citations"] = "relevance",
-                     include_details: bool = False) -> dict:
+                     include_details: bool = False,
+                     document_types: list[Literal["Article", "Review", "Proceedings Paper"]] | None = None) -> dict:
     """Search WoS Core Collection using one field or an advanced multi-field plan; optionally return full records."""
     if (not query.strip() and not rows) or not 1 <= max_results <= 250 or not 0 <= login_wait <= 600:
         raise ValueError("Supply a query, 1–250 results and 0–600 seconds of login wait")
@@ -151,7 +168,9 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
         banner_close = page.locator("#onetrust-banner-sdk .onetrust-close-btn-handler")
         await page.add_locator_handler(banner_close, lambda: banner_close.click())
         if not session["resuming"]:
-            await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=90000)
+            response = await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=90000)
+            if failure := response_failure(response):
+                return failure
             if urlsplit(page.url).hostname == CLARIVATE_LOGIN_HOST and LOGIN_URL:
                 await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
         if urlsplit(page.url).hostname != WOS_HOST:
@@ -166,22 +185,28 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
                 return {"status": "institutional_login_pending", "host": urlsplit(page.url).hostname,
                         "waited_seconds": login_wait, "window_foreground_confirmed": foreground}
         if urlsplit(page.url).path != "/wos/woscc/basic-search":
-            await page.goto(SEARCH_URL, wait_until="domcontentloaded")
+            response = await page.goto(SEARCH_URL, wait_until="domcontentloaded")
+            if failure := response_failure(response):
+                return failure
         try:
             await page.locator("#search-option-0").wait_for(timeout=30000)
         except BrowserTimeout:
             return {"status": "login_required_or_page_unavailable", "host": urlsplit(page.url).hostname}
         params = urlencode({"queryJson": json.dumps(rows), "eventMode": "oneClickSearch"})
-        await page.goto(HOME + "/general-summary?" + params, wait_until="domcontentloaded")
+        response = await page.goto(HOME + "/general-summary?" + params, wait_until="domcontentloaded")
+        if failure := response_failure(response):
+            return failure
         results = page.get_by_role("heading", name=re.compile(r"[\d,]+ results? from Web of Science Core Collection", re.I))
         empty = page.get_by_text(re.compile(r"^No (?:results|records)(?: found| were found)", re.I))
         await results.or_(empty).first.wait_for(timeout=60000)
         if not await results.count():
-            return {"status": "ok", "query": rows, "total": 0, "papers": []}
+            return {"status": "ok", "query": rows, "total": 0, "site_total": 0, "candidates_read": 0,
+                    "eligible_count": 0, "pages_read": 1, "papers": []}
         total = int(re.search(r"[\d,]+", await results.first.inner_text())[0].replace(",", ""))
         reject = page.locator("#onetrust-reject-all-handler")
         if await reject.is_visible():
             await reject.click()
+        site_total_before_index = total
         if source_index:
             group = page.get_by_role("group", name="Web of Science Index", exact=True)
             option = group.get_by_role("checkbox", name=re.compile(
@@ -252,15 +277,41 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
             await page.wait_for_url(lambda url: url != old_url, timeout=15000)
             pages_read += 1
         complete = len(papers) == min(max_results, total)
-        if include_details:
+        if include_details or document_types:
             for record in papers.values():
                 try:
                     await _record_metadata(page, record)
                 except BrowserTimeout:
                     record["detail_status"] = "unavailable"
                     complete = False
+        candidates = list(papers.values())
+        observed = observed_order(candidates, sort_by)
+        allowed = {name.casefold() for name in document_types or []}
+        rejected = []
+        eligible = []
+        for record in candidates:
+            year = record.get("year")
+            kind = record.get("document_type") or ""
+            labels = {item.strip().casefold() for item in re.split(r"[;,]", kind)}
+            reason = None
+            if (year_start or year_end) and year is None:
+                reason = "year_unverified"
+            elif year is not None and ((year_start and year < year_start) or (year_end and year > year_end)):
+                reason = "year_out_of_range"
+            elif allowed and not labels.intersection(allowed):
+                reason = "document_type_mismatch" if kind else "document_type_unverified"
+            if reason:
+                rejected.append({"accession": record["accession"], "title": record["title"], "year": year,
+                                 "document_type": kind or None, "reason": reason})
+            else:
+                eligible.append(record)
+        sort_control_confirmed = sort_applied == "site"
+        if sort_by != "relevance" and (not sort_control_confirmed or observed["status"] == "contradicted"):
+            sort_applied = "captured_candidates_only"
+            metric = "citations" if sort_by == "citations" else "year"
+            eligible.sort(key=lambda record: record.get(metric) or 0, reverse=True)
         if output_dir:
-            for record in papers.values():
+            for record in eligible:
                 try:
                     await deliver(page, record, Path(output_dir), full_text or bool(collection_name), collection_name)
                 except (BrowserTimeout, ValueError, OSError) as error:
@@ -271,6 +322,9 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
                 if collection_name:
                     complete &= bool(record.get("archive", {}).get("success"))
         return {"status": "ok" if complete else "partial", "source_index": source_index,
-                "database": "WOSCC", "query": rows, "total": total,
+                "database": "WOSCC", "query": rows, "total": total, "site_total": total,
+                "site_total_before_index": site_total_before_index, "candidates_read": len(candidates),
+                "eligible_count": len(eligible), "rejected": rejected,
                 "sort_requested": sort_by, "sort_applied": sort_applied, "pages_read": pages_read,
-                "papers": list(papers.values())}
+                "sort_control_confirmed": sort_control_confirmed, "sort_observed": observed,
+                "papers": eligible}

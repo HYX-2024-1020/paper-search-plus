@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import re
+import sys
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
@@ -10,12 +11,17 @@ from urllib.request import url2pathname
 import httpx
 from pydantic import BaseModel
 import pymupdf
+from cnki.foreground import activate_zotero
 from wos_delivery import pdf_destination, pdf_matches, save_verified_pdf
 
 BASE = "http://127.0.0.1:23119"
 LIBRARY = "/api/users/0"
 _lock = asyncio.Lock()
 _keys: dict[str, str] = {}
+
+
+class AuthorizationRequired(PermissionError):
+    pass
 
 
 class ArchiveRecord(BaseModel):
@@ -27,6 +33,9 @@ class ArchiveRecord(BaseModel):
     item_type: Literal["journalArticle", "conferencePaper", "thesis", "preprint"]
     doi: str | None = None
     abstract: str | None = None
+    volume: str | None = None
+    issue: str | None = None
+    pages: str | None = None
     file_path: str | None = None
     full_text_url: str | None = None
     full_text_verified: bool = False
@@ -56,6 +65,9 @@ def _entry(record, collection):
         item["DOI"] = _doi(record.doi)
     if record.abstract:
         item["abstractNote"] = record.abstract
+    if record.item_type == "journalArticle":
+        item.update({field: value for field in ("volume", "issue", "pages")
+                     if (value := getattr(record, field))})
     return item
 
 
@@ -74,11 +86,26 @@ class LocalLibrary:
         for _ in range(2):
             key = _keys.get(self.server_id)
             if not key:
-                response = await self.client.post("/api/local/authorize",
+                async def authorize():
+                    return await self.client.post("/api/local/authorize",
                                                   headers={"Zotero-Server-ID": self.server_id},
-                                                  json={"appName": "Paper Search Plus"})
+                                                  json={"appName": "Paper Search Plus"}, timeout=30)
+                try:
+                    async with asyncio.timeout(30):
+                        task = asyncio.create_task(authorize())
+                        try:
+                            done, _ = await asyncio.wait({task}, timeout=0.3)
+                            if not done:
+                                await activate_zotero()
+                                print("Waiting up to 30s for Zotero desktop authorization", file=sys.stderr, flush=True)
+                            response = await task
+                        finally:
+                            if not task.done():
+                                task.cancel()
+                except (TimeoutError, httpx.TimeoutException) as error:
+                    raise AuthorizationRequired("Zotero 授权等待超时，请在桌面端授权后续办") from error
                 if response.status_code in (401, 403, 429):
-                    raise PermissionError("Zotero 写入尚未授权或授权请求受限")
+                    raise AuthorizationRequired("Zotero 写入尚未授权或授权请求受限")
                 response.raise_for_status()
                 authorization = response.json()
                 key = authorization["key"]
@@ -90,7 +117,7 @@ class LocalLibrary:
                 response.raise_for_status()
                 return response
             _keys.pop(self.server_id, None)
-        raise PermissionError("Zotero 拒绝写入授权")
+        raise AuthorizationRequired("Zotero 拒绝写入授权")
 
     async def create(self, route, data):
         response = await self.write("POST", route, json=[data])
@@ -227,6 +254,9 @@ class LocalLibrary:
         result = {"title": record.title, "item_key": key, "already_exists": bool(existing)}
         try:
             result["attachment_key"] = await self.attach(key, record)
+        except AuthorizationRequired as error:
+            result["authorization_required"] = True
+            result["attachment_error"] = str(error)
         except (OSError, httpx.HTTPError, ValueError, PermissionError) as error:
             result["attachment_error"] = str(error)
         return result
@@ -238,7 +268,12 @@ async def archive_selection(collection_name: str, records: list[ArchiveRecord]) 
         raise ValueError("Collection and titles must be nonempty")
     async with _lock, httpx.AsyncClient(base_url=BASE, trust_env=False, timeout=90,
                                          headers={"Zotero-Allowed-Request": "1"}) as client:
-        probe = await client.get(LIBRARY + "/collections/top", params={"limit": 1})
+        try:
+            probe = await client.get(LIBRARY + "/collections/top", params={"limit": 1}, timeout=3)
+        except (httpx.ConnectError, httpx.TimeoutException):
+            return {"status": "zotero_unavailable", "records": []}
+        if probe.status_code in (401, 403, 404):
+            return {"status": "local_api_unavailable", "records": []}
         probe.raise_for_status()
         server_id = probe.headers.get("Zotero-Server-ID")
         if not server_id:
@@ -246,19 +281,24 @@ async def archive_selection(collection_name: str, records: list[ArchiveRecord]) 
         library = LocalLibrary(client, server_id)
         try:
             collection = await library.collection(collection_name.strip())
-        except PermissionError as error:
+        except AuthorizationRequired as error:
             return {"status": "zotero_authorization_required", "message": str(error), "records": []}
         results = []
         for record in records:
             try:
                 result = await library.reconcile(record, collection)
-            except PermissionError as error:
-                results.append({"title": record.title, "error": str(error)})
+            except AuthorizationRequired as error:
+                results.append({"title": record.title, "error": str(error), "authorization_required": True})
                 break
             except (httpx.HTTPError, ValueError) as error:
                 result = {"title": record.title, "error": str(error)}
             results.append(result)
+            if result.get("authorization_required"):
+                break
     return {
+        "status": "zotero_authorization_required" if any(row.get("authorization_required") for row in results)
+        else "ok" if all(row.get("item_key") and not row.get("attachment_error") for row in results)
+        else "partial",
         "collection_key": collection,
         "collection_url": f"zotero://select/library/collections/{collection}",
         "archived_count": sum(bool(row.get("item_key")) for row in results),

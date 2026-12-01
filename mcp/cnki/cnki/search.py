@@ -15,6 +15,7 @@ from typing import List, Dict, Optional, Literal
 from urllib.parse import urlsplit
 
 from .browser import get_context
+from .quality import observed_order
 from .verification import DEFAULT_WAIT, active as _detect_captcha, wait_until_clear
 
 # 检索入口页
@@ -430,7 +431,9 @@ async def search_papers(
         if status in {"fail", "search_mode_unavailable", "row_type_required"}:
             if traffic.get("status") == 429:
                 status = "rate_limited"
-            elif traffic.get("status") in {401, 403}:
+            elif traffic.get("status") == 401:
+                status = "login_required"
+            elif traffic.get("status") == 403:
                 status = "access_denied"
         if status == "no_result":
             # 检索成功执行，但 CNKI 零命中（查新中这是高新颖性信号）
@@ -440,6 +443,11 @@ async def search_papers(
                 "search_mode": search_mode,
                 "query": query,
                 "count": 0,
+                "site_total": 0,
+                "pages_read": 0,
+                "rows_read": 0,
+                "candidates_read": 0,
+                "eligible_count": 0,
                 "papers": [],
                 "message": f"检索成功，CNKI 无匹配文献（零命中），年份 {year_start}-{year_end}。",
             }
@@ -459,6 +467,7 @@ async def search_papers(
                     "document_type_unconfirmed": "未能确认知网文献类型筛选，结果暂不纳入。",
                     "search_mode_unavailable": "未能确认专业检索入口或提交结果。",
                     "rate_limited": "知网暂时限制检索频率。",
+                    "login_required": "知网要求机构登录。",
                     "access_denied": "知网拒绝访问当前入口。",
                 }.get(status, "未能到达可识别的知网结果页。"),
             }
@@ -483,8 +492,8 @@ async def search_papers(
                 return {"success": False, "papers": [], "message": "EI 筛选结果未确认"}
         if sort_by == "relevance":
             relevance = page.locator("#orderList li#FFD:visible")
-            site_sort = not await relevance.count() or await _selected(relevance)
-            if not site_sort:
+            site_sort = bool(await relevance.count()) and await _selected(relevance)
+            if not site_sort and await relevance.count():
                 await relevance.click(timeout=3500)
                 site_sort = await _selected(relevance)
         else:
@@ -526,11 +535,14 @@ async def search_papers(
         candidates = _dedup_by_title(raw)
         typed = [paper for paper in candidates if _matching_type(paper, db_code, confirmed_site_type)]
         papers = _filter_by_year(typed, year_start, year_end, len(typed))
+        observed = observed_order(candidates, sort_by)
+        eligible_count = len(papers)
         if status != "verification_required":
             status = "ok" if typed or confirmed_site_type else "document_type_unconfirmed"
-        if not site_sort and sort_by == "citations":
+        sort_usable = site_sort and observed["status"] != "contradicted"
+        if not sort_usable and sort_by == "citations":
             papers.sort(key=lambda p: p["citations"] if p["citations"] is not None else -1, reverse=True)
-        if not site_sort and sort_by == "time":
+        if not sort_usable and sort_by == "time":
             papers.sort(key=lambda p: p["year"], reverse=True)
         for paper in papers:
             paper["document_type"] = db_code
@@ -546,9 +558,17 @@ async def search_papers(
             "document_type_evidence": "site_facet" if confirmed_site_type else "result_row",
             "site_total": total,
             "sort_requested": sort_by,
-            "sort_applied": "site" if site_sort else "captured_candidates_only",
+            "sort_control_confirmed": site_sort,
+            "sort_observed": observed,
+            "sort_applied": "site" if sort_usable else (
+                "unconfirmed" if sort_by == "relevance" else "captured_candidates_only"
+            ),
             "pages_read": pages_read,
+            "rows_read": sum(map(len, raw)),
             "candidates_read": len(candidates),
+            "eligible_count": eligible_count,
+            "excluded_by_type": len(candidates) - len(typed),
+            "excluded_by_year": len(typed) - eligible_count,
             "count": len(papers),
             "papers": papers,
         }

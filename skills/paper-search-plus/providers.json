@@ -78,7 +78,8 @@
           "collection_name",
           "rows",
           "sort_by",
-          "include_details"
+          "include_details",
+          "document_types"
         ]
       },
       "archive": {

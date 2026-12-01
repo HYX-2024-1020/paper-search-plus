@@ -1,0 +1,160 @@
+"""Run a search plan or deliver an evidence-reviewed shortlist with durable checkpoints."""
+
+import argparse
+import asyncio
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import sys
+
+from provider import INTERACTIVE_WAIT, PAUSED, SKILL, connect, finish_cnki_login, invoke, retry_after, write_report
+
+SUCCESS = {"ok", "partial", "zero_hits"}
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def needs_supplement(result, minimum):
+    return (len(result.get("papers", [])) < minimum
+            or result.get("sort_observed", {}).get("status") == "contradicted"
+            or result.get("status") not in SUCCESS)
+
+
+async def search_provider(name, spec, project, config_path, plan, state, save):
+    registry = spec["operations"]
+    query_states = state.setdefault("queries", {})
+    details = state.setdefault("details", {})
+    state.pop("error", None)
+    async with connect(spec["server"], project, config_path) as client:
+        async def run(action, params):
+            result = await invoke(client, registry, action, params)
+            if name == "cnki":
+                async def call_cnki(operation, payload):
+                    return await invoke(client, registry, operation, payload)
+                result = await finish_cnki_login(action, params, result, call_cnki)
+            return result
+
+        for query in plan["queries"]:
+            query_id = query["id"]
+            prior = query_states.get(query_id, {})
+            if prior.get("state") in {"complete", "skipped", "blocked"}:
+                continue
+            if prior.get("retry_at") and datetime.now(timezone.utc) < datetime.fromisoformat(prior["retry_at"]):
+                return
+            if parent := query.get("fallback_for"):
+                original = query_states[parent]["result"]
+                if not needs_supplement(original, query.get("minimum_candidates", 3)):
+                    query_states[query_id] = {"state": "skipped", "reason": "primary_yield_sufficient"}
+                    save()
+                    continue
+            params = dict(query["parameters"])
+            params["captcha_wait" if name == "cnki" else "login_wait"] = INTERACTIVE_WAIT
+            print(f"{name} {query_id}", file=sys.stderr, flush=True)
+            result = await run("search", params)
+            status = result.get("status")
+            if status is None:
+                status = result["status"] = "ok" if result.get("success") else "search_unconfirmed"
+            phase = ("pending" if status in PAUSED else "complete" if status in SUCCESS
+                     else "blocked" if status == "access_denied" else "failed")
+            query_states[query_id] = {
+                "state": phase, "parameters": params, "result": result,
+                "retry_at": retry_after(result),
+            }
+            save()
+            if phase in {"pending", "blocked"}:
+                return
+
+        if name != "cnki" or not plan.get("details_limit"):
+            return
+        distinct = {}
+        for entry in query_states.values():
+            for paper in entry.get("result", {}).get("papers", []):
+                if paper.get("url"):
+                    key = (re.sub(r"\W", "", paper["title"].casefold()), paper.get("year", ""))
+                    distinct.setdefault(key, {}).setdefault(paper["url"], paper)
+        for variants in list(distinct.values())[:plan["details_limit"]]:
+            url = next((url for url in variants if details.get(url, {}).get("state") == "complete"),
+                       next(iter(variants)))
+            listed_year = variants[url].get("year")
+            prior = details.get(url, {})
+            if prior.get("state") == "complete":
+                continue
+            if prior.get("retry_at") and datetime.now(timezone.utc) < datetime.fromisoformat(prior["retry_at"]):
+                return
+            result = await run("details", {"detail_url": url, "captcha_wait": INTERACTIVE_WAIT})
+            status = result.get("status")
+            phase = "pending" if status in PAUSED else "complete" if status == "ok" else "failed"
+            date = re.search(r"\b(?:19|20)\d{2}\b", result.get("date") or "")
+            details[url] = {"state": phase, "result": result, "retry_at": retry_after(result),
+                            "listed_year": listed_year, "publication_year": int(date[0]) if date else None,
+                            "year_conflict": bool(listed_year and date and str(listed_year) != date[0])}
+            save()
+            if phase == "pending":
+                return
+
+
+async def search(plan, report, project, config_path, providers, save):
+    previous = report.get("plan")
+    if previous:
+        if any(previous.get(key) != plan.get(key) for key in previous if key != "providers"):
+            raise ValueError("Keep the existing question and scope when adding queries")
+        for name, old in previous["providers"].items():
+            new = plan["providers"].get(name, {})
+            if (new.get("queries", [])[:len(old["queries"])] != old["queries"]
+                    or new.get("details_limit", 0) < old.get("details_limit", 0)):
+                raise ValueError(f"Append to the existing {name} queries without editing them")
+    report["plan"] = plan
+    all_states = report.setdefault("search", {})
+    for name, block in plan["providers"].items():
+        known = set()
+        for query in block["queries"]:
+            if query["id"] in known or query.get("fallback_for", "") not in known | {""}:
+                raise ValueError(f"Duplicate query id or invalid fallback in {name}")
+            known.add(query["id"])
+    save()
+
+    async def run_provider(name, block):
+        state = all_states.setdefault(name, {})
+        try:
+            await search_provider(name, providers[name], project, config_path, block, state, save)
+        except (ExceptionGroup, OSError, RuntimeError, ValueError) as error:
+            state["error"] = str(error)
+            save()
+
+    await asyncio.gather(*(run_provider(name, block) for name, block in plan["providers"].items()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("search", "deliver"))
+    parser.add_argument("--input", required=True, type=Path, help="Search plan or reviewed selection JSON")
+    parser.add_argument("--report", required=True, type=Path, help="Path to search-report.json")
+    configuration = parser.add_mutually_exclusive_group()
+    configuration.add_argument("--project", type=Path, help="Optional Codex project overriding MCP configuration")
+    configuration.add_argument("--mcp-config", type=Path, help="Explicit stdio MCP JSON or TOML configuration")
+    parser.add_argument("--retry-missing", action="store_true", help="Try previously unavailable full texts again")
+    args = parser.parse_args()
+    data = read_json(args.input)
+    path = args.report.resolve()
+    report = read_json(path) if path.is_file() else {"topic": data["topic"]}
+    if data["topic"] != report["topic"]:
+        parser.error("The input topic must match the report topic")
+    providers = read_json(SKILL / "providers.json")
+
+    def save():
+        write_report(path, report)
+
+    if args.stage == "search":
+        asyncio.run(search(data, report, args.project, args.mcp_config, providers, save))
+    else:
+        from workflow_delivery import deliver
+        asyncio.run(deliver(data, report, path.parent, args.project, args.mcp_config, providers, save,
+                            args.retry_missing))
+    print(json.dumps({"report": str(path), "stage": args.stage}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

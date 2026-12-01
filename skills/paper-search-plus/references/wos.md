@@ -38,6 +38,8 @@ Codex 中可用仓库虚拟环境执行 `scripts/provider.py wos check` 和 `scr
 
 在现有 field/query 基础上，wos_search 支持 rows。每行使用 field、query 和 operator，可用 TS（主题）、TI（题名）、AB（摘要）、AK（作者关键词）、DO、AU、SO、UT；第一行的 operator 省略。年份仍通过 year_start/year_end 传入。验证检索式的运算顺序，复杂并列组可拆为多轮后合并。sort_by="time" 或 "citations" 在站点菜单选择降序，并记录 sort_applied。检索候选时默认保留简要字段；选中后传 include_details=true 查询发表日期、类型、来源、作者、核心合集被引、摘要和可见 DOI。详情缺字段时保留未知。
 
+需要验证类型时传 `document_types`，可选 `Article`、`Review`、`Proceedings Paper`。工具逐条检查原始记录，在有年份条件时排除年份未知或越界项。报告区分站点总数、实际读取数、可用数与排除原因。排序控件与样本顺序独立记录。
+
 示例
 ```json
 {"query":"","rows":[{"field":"TI","query":"\"Recursive Self-Improvement\""},{"field":"TS","query":"\"large language models\"","operator":"AND"}],"year_start":2025,"year_end":2026,"sort_by":"time","max_results":5,"include_details":true}

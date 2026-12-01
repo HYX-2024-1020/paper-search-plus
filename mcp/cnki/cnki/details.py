@@ -24,6 +24,8 @@ async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
             response = await page.goto(detail_url, wait_until="domcontentloaded", timeout=25000)
         if response and response.status == 429:
             return {"status": "rate_limited", "retry_after": response.headers.get("retry-after")}
+        if response and response.status == 401:
+            return {"status": "login_required"}
         if await active(page) and not await wait_until_clear(page, captcha_wait):
             _pending[detail_url] = page
             return {"status": "verification_required", "verification_required": True}

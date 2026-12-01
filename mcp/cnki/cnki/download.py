@@ -82,6 +82,8 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
     if response and response.status == 429:
         return {"success": False, "status": "rate_limited",
                 "retry_after": response.headers.get("retry-after"), "file_path": ""}
+    if response and response.status == 401:
+        return {"success": False, "status": "login_required", "file_path": ""}
     # 导航后先检测验证码
     if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
         return {

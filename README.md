@@ -57,6 +57,8 @@ python -X utf8 skills/paper-search-plus/scripts/provider.py cnki check
 python -X utf8 skills/paper-search-plus/scripts/provider.py wos check
 ```
 
+需要自动执行分轮检索、异常补查并输出清单、RIS、全文和 Zotero 专题集合时，使用 [工作流说明](skills/paper-search-plus/references/workflow.md)。它接受 Codex 配置或通用 stdio JSON，并用同一个报告从待办续跑。
+
 ## 许可
 
 项目以 MIT 许可发布。知网实现基于 wuruiqi 的 [cnki-mcp](https://github.com/wuruiqi/cnki-mcp)，保留了[上游许可证](mcp/cnki/LICENSE)。项目许可见 [LICENSE](LICENSE)。

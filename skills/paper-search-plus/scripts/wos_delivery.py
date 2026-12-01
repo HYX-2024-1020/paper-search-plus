@@ -50,7 +50,8 @@ def pdf_matches(data, title, doi=None):
         return re.sub(r"\W+", "", value.casefold())
     normalized_title = normalize(title)
     return ((bool(normalized_title) and normalized_title in normalize(front))
-            or bool(doi and doi.casefold() in front.casefold()))
+            or bool(doi and re.search(re.escape(doi) + r"(?=\s|$|[.,;:)\]>，。；）](?:\s|$))",
+                                     front, re.IGNORECASE)))
 
 
 def save_verified_pdf(data, title, doi, destination):

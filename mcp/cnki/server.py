@@ -12,6 +12,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 import re
+import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -66,7 +67,7 @@ async def cnki_login_status() -> dict:
 # ─────────────────────────────────────────────────────────────
 
 @mcp.tool()
-async def cnki_open_login_page(wait_seconds: int = 120) -> dict:
+async def cnki_open_login_page(wait_seconds: int = DEFAULT_WAIT) -> dict:
     """
     打开 CNKI 机构登录页，等待用户手动完成登录，然后自动保存 Cookie。
 
@@ -77,7 +78,7 @@ async def cnki_open_login_page(wait_seconds: int = 120) -> dict:
       4. 输入账号密码，接受条款
 
     Args:
-        wait_seconds: 等待用户完成登录的秒数（默认 120 秒）
+        wait_seconds: 等待用户完成登录的秒数（默认 30 秒）
 
     Returns:
         {"opened": bool, "cookies_saved": int, "message": str}
@@ -97,6 +98,7 @@ async def cnki_open_login_page(wait_seconds: int = 120) -> dict:
             pass
 
     foreground = await bring_to_front(ctx.pages[-1])
+    print(f"Waiting up to {wait_seconds}s for CNKI institutional login", file=sys.stderr, flush=True)
     # 等待用户操作
     login_detected = False
     for _ in range(max(0, wait_seconds)):
@@ -110,6 +112,7 @@ async def cnki_open_login_page(wait_seconds: int = 120) -> dict:
     else:
         n = 0
     return {"opened": True, "session_detected": login_detected, "cookies_saved": n,
+            "status": "ok" if login_detected else "cnki_login_pending",
             "window_foreground_confirmed": foreground,
             "message": "机构登录窗口已保留，浏览器使用独立的持久化配置。"}
 
