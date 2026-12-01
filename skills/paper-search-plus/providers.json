@@ -1,0 +1,124 @@
+{
+  "cnki": {
+    "label": "中国知网",
+    "status": "connected",
+    "server": "cnki-local",
+    "operations": {
+      "search": {
+        "tool": "cnki_search",
+        "parameters": [
+          "query",
+          "db_code",
+          "source_index",
+          "year_start",
+          "year_end",
+          "max_results",
+          "captcha_wait",
+          "search_mode",
+          "sort_by",
+          "max_pages"
+        ]
+      },
+      "download": {
+        "tool": "cnki_download_pdf",
+        "parameters": [
+          "detail_url",
+          "title",
+          "output_dir",
+          "captcha_wait"
+        ]
+      },
+      "archive": {
+        "tool": "cnki_import_to_zotero",
+        "parameters": [
+          "papers",
+          "collection_name"
+        ]
+      },
+      "details": {
+        "tool": "cnki_details",
+        "parameters": [
+          "detail_url",
+          "captcha_wait"
+        ]
+      },
+      "login_status": {
+        "tool": "cnki_login_status",
+        "parameters": []
+      },
+      "login": {
+        "tool": "cnki_open_login_page",
+        "parameters": [
+          "wait_seconds"
+        ]
+      }
+    },
+    "source_filters": {
+      "EI": "知网结果页 EI 来源筛选"
+    },
+    "guide": "references/cnki.md"
+  },
+  "wos": {
+    "label": "Web of Science",
+    "status": "connected",
+    "server": "wos-local",
+    "operations": {
+      "search": {
+        "tool": "wos_search",
+        "parameters": [
+          "query",
+          "field",
+          "year_start",
+          "year_end",
+          "max_results",
+          "login_wait",
+          "source_index",
+          "output_dir",
+          "full_text",
+          "collection_name",
+          "rows",
+          "sort_by",
+          "include_details"
+        ]
+      },
+      "archive": {
+        "tool": "wos_archive",
+        "parameters": [
+          "ris_path",
+          "pdf_path",
+          "full_text_url",
+          "collection_name"
+        ]
+      },
+      "archive_selection": {
+        "tool": "archive_selection",
+        "parameters": [
+          "collection_name",
+          "records"
+        ]
+      },
+      "resolve_full_text": {
+        "tool": "resolve_full_text",
+        "parameters": [
+          "title",
+          "doi",
+          "output_path",
+          "output_dir",
+          "publisher_url"
+        ]
+      },
+      "reuse_zotero_full_text": {
+        "tool": "reuse_zotero_full_text",
+        "parameters": [
+          "record",
+          "output_path",
+          "output_dir"
+        ]
+      }
+    },
+    "source_filters": {
+      "SCI-EXPANDED": "WoS 结果页 Web of Science Index 分面"
+    },
+    "guide": "references/wos.md"
+  }
+}

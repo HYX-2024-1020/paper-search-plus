@@ -1,0 +1,62 @@
+# 论文强化搜索 · Paper Search Plus
+
+`paper-search-plus` 是一套 Agent Skill 和两套本地 MCP 服务器。它把研究主题转成中国知网专业检索与 Web of Science 核心合集检索，核对题录和摘要、精选候选，并按需下载有权获取的全文和归档到 Zotero。支持只查、限定数据库、只下载和续办。
+
+- [Skill](skills/paper-search-plus/SKILL.md) 定义检索、筛选、证据核验和续办流程。
+- [知网 MCP](mcp/cnki/server.py) 提供检索、题录详情、登录、全文下载与 Zotero 工具。
+- [WoS MCP](skills/paper-search-plus/scripts/wos_archive.py) 提供多字段检索、RIS 导出、全文核验与两库共享的 Zotero 归档。
+
+## 安装运行环境
+
+准备带桌面会话的电脑、Git 和完整的 Python 3.11 或更新版本。浏览器用于操作已获授权的数据库会话。需要归档时，安装并启动 Zotero 10 桌面端，按其界面完成本地 API 写入授权。
+
+```sh
+git clone https://github.com/HYX-2024-1020/paper-search-plus.git
+cd paper-search-plus
+python -m venv .venv
+```
+
+Windows PowerShell
+
+```powershell
+& ./.venv/Scripts/python.exe -m pip install -e ./mcp/cnki
+& ./.venv/Scripts/python.exe -m playwright install chromium
+& ./.venv/Scripts/python.exe -X utf8 scripts/mcp_config.py
+```
+
+macOS / Linux
+
+```sh
+./.venv/bin/python -m pip install -e ./mcp/cnki
+./.venv/bin/python -m playwright install chromium
+./.venv/bin/python -X utf8 scripts/mcp_config.py
+```
+
+Linux 可能需要按 Playwright 的提示安装系统依赖。MCP 运行时使用仓库中两份入口脚本的绝对路径，移动仓库后重新生成配置。推荐每个数据库配置目录同一时间只交给一个 MCP 宿主使用。
+
+## 接入 Agent
+
+**Codex** 将上一步生成的两个 `[mcp_servers.*]` 段合并到用户级 `config.toml`。默认位置为 `~/.codex/config.toml`，设置了 `CODEX_HOME` 时使用该目录。已有同名服务时更新对应段。将整个 [skills/paper-search-plus](skills/paper-search-plus) 目录复制到用户技能目录 `~/.codex/skills/`，也可以放在目标工作区的 `.agents/skills/`。重新启动宿主或开启新会话，调用 `$paper-search-plus`。
+
+**其他 Agent** 用同一个虚拟环境的 Python 执行 `-X utf8 scripts/mcp_config.py --format json`，将生成的 `mcpServers` 条目合并到宿主的 stdio MCP 配置。把整个 Skill 目录安装到宿主的技能目录。只支持 MCP 的客户端也可直接调用两个服务器的工具，工作流说明见 [SKILL.md](skills/paper-search-plus/SKILL.md)。
+
+示例请求：**用论文强化搜索，只查 Web of Science 核心合集，精选 5 篇关于虚拟现实近眼显示的 2022 年以来论文。**
+
+## 登录与存储
+
+- 知网通过 `cnki_open_login_page` 打开浏览器，由使用者完成机构登录或人工验证。可在 `mcp/cnki/.env`（参考 [模板](mcp/cnki/.env.example)）覆盖持久化浏览器目录、Cookie 文件和下载暂存位置。
+- WoS 默认打开核心合集，使用专用 Chromium 配置。遇到登录跳转时，在弹出的浏览器中用已有权限完成登录。可在 `wos-local` 的 MCP 环境中设置 `WOS_LOGIN_URL`（机构提供的 WoS 登录入口）、`WOS_BROWSER_CHANNEL`（例如 `msedge` 或 `chrome`）和 `WOS_PROFILE_DIR`（浏览器配置目录）。未指定目录时，使用本机应用数据目录或 XDG 状态目录下的 `paper-search-plus/wos-profile`。
+- 完整任务默认将已获授权、经过核验的全文保存在工作区对应的 `sources`，在 Zotero 的「我的文库」中归档，并在 `sources` 同级保存检索记录。浏览器登录状态由各自的本地配置目录保存。
+
+## 验证安装
+
+在已配置 Codex 的环境中，用虚拟环境的 Python 从仓库根目录执行以下两个命令。把开头的 `python` 换成上述虚拟环境解释器路径，或先激活虚拟环境。这两个检查会启动 MCP 服务并验证工具及参数注册。
+
+```sh
+python -X utf8 skills/paper-search-plus/scripts/provider.py cnki check
+python -X utf8 skills/paper-search-plus/scripts/provider.py wos check
+```
+
+## 许可
+
+项目以 MIT 许可发布。知网实现基于 wuruiqi 的 [cnki-mcp](https://github.com/wuruiqi/cnki-mcp)，保留了[上游许可证](mcp/cnki/LICENSE)。项目许可见 [LICENSE](LICENSE)。

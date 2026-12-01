@@ -1,0 +1,691 @@
+"""
+search.py — CNKI 文献检索
+
+策略：表单交互检索（2026 验证可用）。
+  1. 打开 kns8s 首页
+  2. 在 #txt_search 填关键词，点 .search-btn
+  3. 跳转到结果页，解析 .result-table-list 表格
+
+注：CNKI 旧版 SKey GET 参数已失效，必须走表单提交。
+"""
+
+import asyncio
+import re
+from typing import List, Dict, Optional, Literal
+from urllib.parse import urlsplit
+
+from .browser import get_context
+from .verification import DEFAULT_WAIT, active as _detect_captcha, wait_until_clear
+
+# 检索入口页
+_SEARCH_HOME = "https://kns.cnki.net/kns8s/"
+
+# 检索框 / 检索按钮选择器
+_INPUT_SELECTORS = ["input#txt_search", "input.search-input", "input[name='kw']"]
+_BUTTON_SELECTORS = ["input.search-btn", ".search-btn", "button.search-btn"]
+
+# 结果页有结果时的标志选择器
+_RESULT_MARKERS = [
+    ".result-table-list",
+    "#gridTable",
+    ".brief-list",
+]
+
+# 结果页"零结果"的文字标志（命中=到达结果页但无文献，≠ 加载失败）。
+# CNKI 检索无命中时正文极短并出现"抱歉"等字样，无 .result-table-list 容器。
+_NO_RESULT_TEXTS = ["抱歉", "没有找到", "未检索到", "检索结果为空", "未找到", "共找到 0"]
+
+# 结果行选择器（按优先级）
+_ROW_SELECTORS = [
+    ".result-table-list tbody tr",
+    "#gridTable tbody tr",
+    "table.result-table-list tr",
+]
+
+# 字段选择器（已在 2026 实测确认）
+_FIELD_SELECTORS: Dict[str, List[str]] = {
+    "title":     ["td.name a", "a.fz14", ".name a"],
+    "year":      ["td.date", ".date"],
+    "journal":   ["td.source", ".source"],
+    "authors":   ["td.author", ".author"],
+    "citations": ["td.quote", ".quote", "td.cited", ".cited"],
+}
+
+# 数据库标签页（按 db_code 限定文献类型）
+_DB_TAB_TEXT = {
+    "CJFD": "学术期刊",
+    "CDFD": "博士",
+    "CMFD": "硕士",
+    "CPFD": "会议",
+}
+
+# 排序按钮选择器
+_SORT_SELECTORS: Dict[str, List[str]] = {
+    "citations": [
+        "#orderList li#CF",
+        "a:has-text('被引量')",
+        "a:has-text('被引')",
+        "li a:has-text('被引')",
+        ".sort-list a:has-text('被引')",
+    ],
+    "time": [
+        "#orderList li#PT",
+        "a:has-text('发表时间')",
+        "li a:has-text('发表时间')",
+        ".sort-list a:has-text('时间')",
+        "a:has-text('时间')",
+    ],
+}
+
+
+async def _fill_and_search(page, query: str) -> str:
+    """在检索框输入关键词并提交。
+
+    返回三态字符串：
+      "ok"        到达结果页且有结果容器
+      "no_result" 到达结果页但零命中（出现"抱歉/没有找到"等，无结果容器）
+      "fail"      未能填表/提交/到达结果页（疑似登录失效或 DOM 变更）
+    """
+    # 填检索框
+    filled = False
+    for sel in _INPUT_SELECTORS:
+        try:
+            if await page.locator(sel).count() > 0:
+                await page.fill(sel, query)
+                filled = True
+                break
+        except Exception:
+            pass
+    if not filled:
+        return "fail"
+
+    # 点检索按钮（失败则回车兜底）
+    clicked = False
+    for sel in _BUTTON_SELECTORS:
+        try:
+            if await page.locator(sel).count() > 0:
+                await page.locator(sel).first.click()
+                clicked = True
+                break
+        except Exception:
+            pass
+    if not clicked:
+        try:
+            await page.press(_INPUT_SELECTORS[0], "Enter")
+        except Exception:
+            return "fail"
+
+    # 等结果容器出现
+    await page.wait_for_timeout(4500)
+    for marker in _RESULT_MARKERS:
+        try:
+            if await page.locator(marker).count() > 0:
+                return "ok"
+        except Exception:
+            pass
+
+    # 无结果容器：再判定是"零命中"还是"加载失败"
+    # 已离开首页（URL 含 /search）且正文出现零结果字样 → 零命中
+    try:
+        body = await page.evaluate("document.body.innerText")
+    except Exception:
+        body = ""
+    on_result_page = "/search" in (page.url or "")
+    if on_result_page and any(t in body for t in _NO_RESULT_TEXTS):
+        return "no_result"
+    return "fail"
+
+
+async def _selected(locator) -> bool:
+    return await locator.evaluate("""e => [e,e.parentElement,e.closest('li')].some(n => n && (
+        ['true','page'].includes(n.getAttribute('aria-current')) ||
+        n.getAttribute('aria-selected') === 'true' ||
+        /(?:^|\\s)(?:active|current|selected|cur|on)(?:\\s|$)/i.test(n.className || '')
+    ))""")
+
+
+async def _restrict_to_db(page, db: str) -> bool:
+    label = _DB_TAB_TEXT.get(db)
+    if not label:
+        return False
+    codes = {"CJFD": "JOURNAL", "CPFD": "CONFERENCE"}
+    tab = (page.locator(f'a[name="classify"][resource="{codes[db]}"]:visible') if db in codes
+           else page.get_by_text(label, exact=True).filter(visible=True))
+    if not await tab.count():
+        tab = page.get_by_text(label, exact=True).filter(visible=True)
+    if await tab.count() != 1:
+        return False
+    try:
+        if not await _selected(tab):
+            await tab.click(timeout=3500)
+            for _ in range(12):
+                if await _selected(tab):
+                    break
+                await asyncio.sleep(0.25)
+        return await _selected(tab)
+    except Exception:
+        return False
+
+
+async def _professional_search(page, query: str) -> str:
+    tab = page.get_by_text("专业检索", exact=True).filter(visible=True)
+    try:
+        if await tab.count() == 1:
+            await tab.click(timeout=4000)
+        box = page.locator("textarea.majorSearch:visible")
+        await box.first.wait_for(timeout=4500)
+        if await box.count() != 1:
+            return "search_mode_unavailable"
+        await box.fill(query)
+        submit = page.locator("input.btn-search:visible")
+        if await submit.count() != 1:
+            return "search_mode_unavailable"
+        await submit.click(timeout=4000)
+        for _ in range(24):
+            if await _detect_captcha(page):
+                return "verification_required"
+            if await page.locator(", ".join(_RESULT_MARKERS)).count():
+                return "ok"
+            body = await page.locator("body").inner_text()
+            if any(marker in body for marker in _NO_RESULT_TEXTS) and "结果中检索" in body:
+                return "no_result"
+            await asyncio.sleep(0.35)
+    except Exception:
+        return "verification_required" if await _detect_captcha(page) else "search_mode_unavailable"
+    return "search_mode_unavailable"
+
+
+async def _try_navigate_search(page, query: str, year_start: int, year_end: int, db: str, captcha_wait: int, search_mode: str = 'basic') -> str:
+    """打开检索首页并提交检索。
+
+    返回 _fill_and_search 的三态："ok" / "no_result" / "fail"。
+    """
+    if page.url == "about:blank":
+        try:
+            await page.goto(_SEARCH_HOME + ("AdvSearch" if search_mode == "professional" else ""), wait_until="domcontentloaded", timeout=25_000)
+            await page.wait_for_timeout(1500)
+        except Exception:
+            return "fail"
+
+    # 无需刷新验证页。通过后优先接收原表单返回的结果，必要时补交一次。
+    for attempt in range(2):
+        if await _detect_captcha(page):
+            if not await wait_until_clear(page, captcha_wait):
+                return "verification_required"
+        if any([await page.locator(sel).first.is_visible() for sel in _RESULT_MARKERS]):
+            break
+        status = await (_professional_search(page, query) if search_mode == "professional"
+                        else _fill_and_search(page, query))
+        if await _detect_captcha(page):
+            if attempt == 1:
+                if not await wait_until_clear(page, captcha_wait):
+                    return "verification_required"
+                if not any([await page.locator(sel).first.is_visible() for sel in _RESULT_MARKERS]):
+                    return "fail"
+                break
+            continue
+        if status != "ok":
+            return status
+        break
+
+    # 限定文献类型（期刊/学位论文）
+    selected = await _restrict_to_db(page, db)
+    if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
+        return "verification_required"
+    return "ok" if selected else "row_type_required"
+
+
+async def _descending_sort(locator) -> bool:
+    if not await _selected(locator):
+        return False
+    identifier = await locator.get_attribute("id")
+    if identifier in {"CF", "PT"}:
+        return "DESC" in (await locator.get_attribute("class") or "").split()
+    return True
+
+
+async def _click_sort(page, sort_by: str) -> bool:
+    """点击排序按钮（'citations' 或 'time'），等待结果重新加载。返回是否成功点击。"""
+    for sel in _SORT_SELECTORS.get(sort_by, []):
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0 and await loc.is_visible(timeout=2000):
+                if not await _descending_sort(loc):
+                    await loc.click(timeout=3500)
+                for _ in range(12):
+                    if await _descending_sort(loc):
+                        return True
+                    await asyncio.sleep(0.25)
+        except Exception:
+            pass
+    return False
+
+
+async def _extract_rows(page, max_count: int) -> List[Dict]:
+    """从当前结果页提取论文列表（含引用量）。"""
+
+    async def first_text(row, selectors: List[str]) -> str:
+        for sel in selectors:
+            try:
+                el = await row.query_selector(sel)
+                if el:
+                    text = (await el.text_content() or "").strip()
+                    if text:
+                        return text
+            except Exception:
+                pass
+        return ""
+
+    papers = []
+
+    for row_sel in _ROW_SELECTORS:
+        rows = await page.query_selector_all(row_sel)
+        if not rows:
+            continue
+
+        for row in rows:
+            if len(papers) >= max_count:
+                break
+            try:
+                # 标题（必须有）
+                title_el = None
+                for sel in _FIELD_SELECTORS["title"]:
+                    title_el = await row.query_selector(sel)
+                    if title_el:
+                        break
+                if not title_el:
+                    continue
+
+                title = (await title_el.text_content() or "").strip()
+                if not title or len(title) < 4:
+                    continue
+
+                href  = (await title_el.get_attribute("href") or "").strip()
+                year      = await first_text(row, _FIELD_SELECTORS["year"])
+                journal   = await first_text(row, _FIELD_SELECTORS["journal"])
+                authors   = await first_text(row, _FIELD_SELECTORS["authors"])
+                cite_text = await first_text(row, _FIELD_SELECTORS["citations"])
+
+                publication_date = year
+                raw_doc_type = await first_text(row, ["td.data"])
+                m = re.search(r"\d{4}", year)
+                year = m.group() if m else ""
+
+                # 引用量：提取数字
+                cm = re.search(r"\d[\d,]*", cite_text)
+                citations = int(cm.group().replace(",", "")) if cm else None
+
+                papers.append({
+                    "title":     title,
+                    "href":      href,
+                    "year":      year,
+                    "publication_date": publication_date or None,
+                    "site_document_type": raw_doc_type or None,
+                    "journal":   journal,
+                    "authors":   authors,
+                    "citations": citations,
+                    "url":       href if href.startswith("http") else f"https://kns.cnki.net{href}",
+                })
+            except Exception:
+                pass
+
+        if papers:
+            break  # 第一个有效选择器命中后停止
+
+    return papers
+
+
+def _filter_by_year(papers: List[Dict], year_start: int, year_end: int, max_n: int) -> List[Dict]:
+    """只保留能确认位于指定年份范围内的记录。"""
+    filtered = []
+    for p in papers:
+        y = p.get("year", "")
+        if not y.isdigit() or not (year_start <= int(y) <= year_end):
+            continue
+        filtered.append(p)
+    return filtered[:max_n]
+
+
+def _matching_type(paper, db_code, site_selected):
+    label = paper.get("site_document_type")
+    if not label:
+        return site_selected
+    terms = {"CJFD": ("期刊",), "CPFD": ("会议",), "CDFD": ("博士",), "CMFD": ("硕士",)}
+    return any(term in label for term in terms.get(db_code, ()))
+
+
+def _dedup_by_title(lists: List[List[Dict]]) -> List[Dict]:
+    """将多个论文列表合并去重（按标题归一化后判断）。"""
+    seen = set()
+    result = []
+    for papers in lists:
+        for p in papers:
+            key = re.sub(r"\s+", "", p.get("title", "")).lower()
+            if key and key not in seen:
+                seen.add(key)
+                result.append(p)
+    return result
+
+
+# 仅在等待人工验证时保留页面。恢复时必须匹配原查询与浏览器会话。
+_pending_pages = {}
+
+async def _search_page(ctx, key):
+    page = _pending_pages.pop(key, None)
+    if page is not None and not page.is_closed() and page.context is ctx:
+        return page
+    return await ctx.new_page()
+
+
+async def search_papers(
+    query: str,
+    year_start: int = 2018,
+    year_end: int = 2026,
+    max_results: int = 6,
+    db_code: str = "CJFD",
+    source_index: Optional[str] = None,
+    captcha_wait: int = DEFAULT_WAIT,
+    search_mode: Literal['basic', 'professional'] = 'basic',
+    sort_by: Literal['relevance', 'time', 'citations'] = 'relevance',
+    max_pages: int = 4,
+) -> Dict:
+    """
+    搜索 CNKI 期刊论文（按相关度）。
+
+    Args:
+        query:       检索词（主题检索，支持空格分隔多词）
+        year_start:  起始年份
+        year_end:    结束年份
+        max_results: 最多返回论文数
+        db_code:     数据库代码（CJFD=期刊, CDFD=博士论文, CMFD=硕士论文）
+
+    Returns:
+        {
+          "success": bool,
+          "query": str,
+          "count": int,
+          "papers": [{"title", "authors", "year", "journal", "citations", "url", "href"}, ...]
+          "message": str
+        }
+    """
+    if not query.strip() or year_start > year_end or not 1 <= max_results <= 250 or not 1 <= max_pages <= 10:
+        raise ValueError("Invalid query, year range, result limit or page limit")
+    ctx = await get_context()
+    key = (query, year_start, year_end, db_code, source_index, search_mode, sort_by)
+    page = await _search_page(ctx, key)
+    status = None
+    traffic = {}
+
+    def observe_response(response):
+        if (urlsplit(response.url).hostname == "kns.cnki.net"
+                and response.request.resource_type in {"document", "fetch", "xhr"}
+                and response.status in {401, 403, 429}):
+            traffic["status"] = response.status
+            traffic["retry_after"] = response.headers.get("retry-after")
+
+    page.on("response", observe_response)
+    try:
+        status = await _try_navigate_search(page, query, year_start, year_end, db_code, captcha_wait, search_mode)
+
+        if status in {"fail", "search_mode_unavailable", "row_type_required"}:
+            if traffic.get("status") == 429:
+                status = "rate_limited"
+            elif traffic.get("status") in {401, 403}:
+                status = "access_denied"
+        if status == "no_result":
+            # 检索成功执行，但 CNKI 零命中（查新中这是高新颖性信号）
+            return {
+                "success": True,
+                "status": "zero_hits",
+                "search_mode": search_mode,
+                "query": query,
+                "count": 0,
+                "papers": [],
+                "message": f"检索成功，CNKI 无匹配文献（零命中），年份 {year_start}-{year_end}。",
+            }
+
+        if status not in {"ok", "row_type_required"}:
+            return {
+                "success": False,
+                "status": status,
+                "search_mode": search_mode,
+                "query": query,
+                "count": 0,
+                "papers": [],
+                "verification_required": status == "verification_required",
+                "retry_after": traffic.get("retry_after") if status == "rate_limited" else None,
+                "message": {
+                    "verification_required": "请在已打开的窗口完成验证，然后重新调用同一检索。",
+                    "document_type_unconfirmed": "未能确认知网文献类型筛选，结果暂不纳入。",
+                    "search_mode_unavailable": "未能确认专业检索入口或提交结果。",
+                    "rate_limited": "知网暂时限制检索频率。",
+                    "access_denied": "知网拒绝访问当前入口。",
+                }.get(status, "未能到达可识别的知网结果页。"),
+            }
+
+        confirmed_site_type = status == "ok"
+        if source_index:
+            if source_index.upper() != "EI":
+                raise ValueError("目前支持 EI 来源筛选")
+            box = page.locator('input[type=checkbox][title="EI"]')
+            if await box.count() != 1:
+                return {"success": False, "papers": [], "message": "当前结果页没有唯一 EI 来源选项"}
+            # Clicking the source facet applies it immediately.
+            facet = box.locator("..").locator("a").first
+            first_before = await page.locator(".result-table-list tbody tr").first.inner_text()
+            await facet.click()
+            for _ in range(32):
+                await page.wait_for_timeout(250)
+                row = page.locator(".result-table-list tbody tr").first
+                if await row.count() and await row.inner_text() != first_before:
+                    break
+            if not await box.is_checked() or not await row.count() or await row.inner_text() == first_before:
+                return {"success": False, "papers": [], "message": "EI 筛选结果未确认"}
+        if sort_by == "relevance":
+            relevance = page.locator("#orderList li#FFD:visible")
+            site_sort = not await relevance.count() or await _selected(relevance)
+            if not site_sort:
+                await relevance.click(timeout=3500)
+                site_sort = await _selected(relevance)
+        else:
+            site_sort = await _click_sort(page, sort_by)
+        total_text = await page.locator("body").inner_text()
+        total = re.search(r"共找到\s*([\d,]+)\s*条结果", total_text)
+        total = int(total[1].replace(",", "")) if total else None
+        raw = []
+        pages_read = 0
+        for _ in range(max_pages):
+            batch = await _extract_rows(page, max_results * 4)
+            if not batch or (raw and batch[0]["url"] == raw[-1][0]["url"]):
+                break
+            raw.append(batch)
+            pages_read += 1
+            if site_sort and len(_filter_by_year(
+                    [paper for paper in _dedup_by_title(raw) if _matching_type(paper, db_code, confirmed_site_type)],
+                    year_start, year_end, max_results)) >= max_results:
+                break
+            next_page = page.locator("#PageNext:visible")
+            if not await next_page.count():
+                next_page = page.get_by_text("下一页", exact=True).filter(visible=True)
+            if pages_read == max_pages or await next_page.count() != 1 or not await next_page.is_enabled():
+                break
+            first = batch[0]["title"]
+            await next_page.click(timeout=4000)
+            for _ in range(20):
+                if await _detect_captcha(page):
+                    status = "verification_required"
+                    if not await wait_until_clear(page, captcha_wait):
+                        break
+                    status = "ok"
+                check = await _extract_rows(page, 1)
+                if check and check[0]["title"] != first:
+                    break
+                await asyncio.sleep(0.25)
+            if status == "verification_required":
+                break
+        candidates = _dedup_by_title(raw)
+        typed = [paper for paper in candidates if _matching_type(paper, db_code, confirmed_site_type)]
+        papers = _filter_by_year(typed, year_start, year_end, len(typed))
+        if status != "verification_required":
+            status = "ok" if typed or confirmed_site_type else "document_type_unconfirmed"
+        if not site_sort and sort_by == "citations":
+            papers.sort(key=lambda p: p["citations"] if p["citations"] is not None else -1, reverse=True)
+        if not site_sort and sort_by == "time":
+            papers.sort(key=lambda p: p["year"], reverse=True)
+        for paper in papers:
+            paper["document_type"] = db_code
+        papers = papers[:max_results]
+        return {
+            "success": status == "ok",
+            "status": status,
+            "verification_required": status == "verification_required",
+            "query": query,
+            "search_mode": search_mode,
+            "source_index": source_index,
+            "document_type_confirmed": db_code if (typed or confirmed_site_type) else None,
+            "document_type_evidence": "site_facet" if confirmed_site_type else "result_row",
+            "site_total": total,
+            "sort_requested": sort_by,
+            "sort_applied": "site" if site_sort else "captured_candidates_only",
+            "pages_read": pages_read,
+            "candidates_read": len(candidates),
+            "count": len(papers),
+            "papers": papers,
+        }
+    finally:
+        page.remove_listener("response", observe_response)
+        if status == "verification_required":
+            _pending_pages[key] = page
+        elif not page.is_closed():
+            await page.close()
+
+
+async def search_multi_sort(
+    query: str,
+    year_start: int = 2018,
+    year_end: int = 2026,
+    top_n_by_time: int = 50,
+    top_n_by_citations: int = 50,
+    db_code: str = "CJFD",
+    captcha_wait: int = DEFAULT_WAIT,
+) -> Dict:
+    """
+    搜索 CNKI 论文，分别按发表时间和引用量排序取前 N 篇，合并去重后返回。
+
+    Args:
+        query:              检索词
+        year_start:         起始年份
+        year_end:           结束年份
+        top_n_by_time:      按发表时间取前 N 篇（0 = 禁用此排序）
+        top_n_by_citations: 按引用量取前 N 篇（0 = 禁用此排序）
+        db_code:            数据库代码
+
+    Returns:
+        {
+          "success": bool,
+          "papers": [...],            # 合并去重后列表
+          "by_time_count": int,
+          "by_citations_count": int,
+          "total_after_dedup": int,
+          "sort_used": {"time": bool, "citations": bool},  # 是否成功使用 CNKI 排序
+          "message": str,
+        }
+    """
+    ctx = await get_context()
+    key = (query, year_start, year_end, db_code)
+    page = await _search_page(ctx, key)
+    status = None
+    try:
+        status = await _try_navigate_search(page, query, year_start, year_end, db_code, captcha_wait)
+        if status == "no_result":
+            return {
+                "success": True,
+                "papers": [],
+                "by_time_count": 0,
+                "by_citations_count": 0,
+                "total_after_dedup": 0,
+                "sort_used": {"time": False, "citations": False},
+                "message": "检索成功，CNKI 无匹配文献（零命中）。",
+            }
+        if status not in {"ok", "row_type_required"}:
+            return {
+                "success": False,
+                "papers": [],
+                "by_time_count": 0,
+                "by_citations_count": 0,
+                "total_after_dedup": 0,
+                "sort_used": {"time": False, "citations": False},
+                "verification_required": status == "verification_required",
+                "message": "请在已打开的窗口完成验证，然后继续原检索。" if status == "verification_required" else (
+                    "未能到达搜索结果页。可能原因：\n"
+                    "1. 未登录 CNKI —— 请先调用 cnki_open_login_page 完成登录\n"
+                    "2. 网络不通 —— 请确认校园网 VPN 已连接\n"
+                    "3. CNKI URL 格式已变更"
+                ),
+            }
+
+        confirmed_site_type = status == "ok"
+        by_citations: List[Dict] = []
+        by_time:      List[Dict] = []
+        sort_used = {"time": False, "citations": False}
+
+        # ── 按引用量排序 ──────────────────────────────────────────
+        if top_n_by_citations > 0:
+            clicked = await _click_sort(page, "citations")
+            sort_used["citations"] = clicked
+            raw = await _extract_rows(page, top_n_by_citations * 3)
+            raw = [p for p in raw if _matching_type(p, db_code, confirmed_site_type)]
+            filtered = _filter_by_year(raw, year_start, year_end, len(raw))
+            if not clicked:
+                # 客户端兜底排序：按 citations 字段降序
+                filtered = sorted(filtered, key=lambda p: (p.get("citations") if p.get("citations") is not None else -1), reverse=True)
+            by_citations = filtered[:top_n_by_citations]
+
+        # ── 按发表时间排序 ────────────────────────────────────────
+        if top_n_by_time > 0:
+            clicked = await _click_sort(page, "time")
+            sort_used["time"] = clicked
+            raw = await _extract_rows(page, top_n_by_time * 3)
+            raw = [p for p in raw if _matching_type(p, db_code, confirmed_site_type)]
+            filtered = _filter_by_year(raw, year_start, year_end, len(raw))
+            if not clicked:
+                # 客户端兜底排序：按年份降序
+                filtered = sorted(
+                    filtered,
+                    key=lambda p: int(p.get("year") or "0"),
+                    reverse=True,
+                )
+            by_time = filtered[:top_n_by_time]
+
+        # ── 两项均未请求时，按相关度取前 50 ──────────────────────
+        if top_n_by_citations == 0 and top_n_by_time == 0:
+            raw = await _extract_rows(page, 150)
+            raw = [p for p in raw if _matching_type(p, db_code, confirmed_site_type)]
+            by_time = _filter_by_year(raw, year_start, year_end, 50)
+
+        # ── 合并去重 ──────────────────────────────────────────────
+        papers = _dedup_by_title([by_citations, by_time])
+
+        parts = []
+        if top_n_by_citations > 0:
+            parts.append(f"被引排序 {len(by_citations)} 篇" if sort_used["citations"] else f"当前页按被引重排 {len(by_citations)} 篇")
+        if top_n_by_time > 0:
+            parts.append(f"时间排序 {len(by_time)} 篇" if sort_used["time"] else f"当前页按年份重排 {len(by_time)} 篇")
+
+        return {
+            "success": True,
+            "papers": papers,
+            "by_time_count": len(by_time),
+            "by_citations_count": len(by_citations),
+            "total_after_dedup": len(papers),
+            "sort_used": sort_used,
+            "message": (
+                f"搜索成功：{'、'.join(parts) if parts else '相关度前50篇'}，"
+                f"合并去重后共 {len(papers)} 篇"
+            ),
+        }
+    finally:
+        if status == "verification_required":
+            _pending_pages[key] = page
+        elif not page.is_closed():
+            await page.close()

@@ -1,0 +1,301 @@
+"""Reconcile a selected bibliography with Zotero My Library through its local API."""
+import asyncio
+import hashlib
+import re
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urljoin, urlsplit
+from urllib.request import url2pathname
+
+import httpx
+from pydantic import BaseModel
+import pymupdf
+from wos_delivery import pdf_destination, pdf_matches, save_verified_pdf
+
+BASE = "http://127.0.0.1:23119"
+LIBRARY = "/api/users/0"
+_lock = asyncio.Lock()
+_keys: dict[str, str] = {}
+
+
+class ArchiveRecord(BaseModel):
+    title: str
+    authors: list[str]
+    year: int | None = None
+    source: str
+    url: str
+    item_type: Literal["journalArticle", "conferencePaper", "thesis", "preprint"]
+    doi: str | None = None
+    abstract: str | None = None
+    file_path: str | None = None
+    full_text_url: str | None = None
+    full_text_verified: bool = False
+
+
+def _title(value):
+    return re.sub(r"\W", "", value.casefold())
+
+
+def _doi(value):
+    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (value or "").strip(), flags=re.I).lower()
+
+
+def _entry(record, collection):
+    source_field = {"journalArticle": "publicationTitle", "conferencePaper": "proceedingsTitle",
+                    "thesis": "university", "preprint": "repository"}[record.item_type]
+    item = {
+        "itemType": record.item_type,
+        "title": record.title,
+        source_field: record.source,
+        "date": str(record.year) if record.year else "",
+        "url": record.url,
+        "collections": [collection],
+        "creators": [{"creatorType": "author", "name": name} for name in record.authors if name],
+    }
+    if record.doi and record.item_type != "thesis":
+        item["DOI"] = _doi(record.doi)
+    if record.abstract:
+        item["abstractNote"] = record.abstract
+    return item
+
+
+class LocalLibrary:
+    def __init__(self, client, server_id):
+        self.client = client
+        self.server_id = server_id
+
+    async def read(self, route, **params):
+        response = await self.client.get(LIBRARY + route, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    async def write(self, method, route, **options):
+        headers = {**options.pop("headers", {}), "Zotero-Server-ID": self.server_id}
+        for _ in range(2):
+            key = _keys.get(self.server_id)
+            if not key:
+                response = await self.client.post("/api/local/authorize",
+                                                  headers={"Zotero-Server-ID": self.server_id},
+                                                  json={"appName": "Paper Search Plus"})
+                if response.status_code in (401, 403, 429):
+                    raise PermissionError("Zotero 写入尚未授权或授权请求受限")
+                response.raise_for_status()
+                authorization = response.json()
+                key = authorization["key"]
+                if authorization.get("remember"):
+                    _keys[self.server_id] = key
+            response = await self.client.request(method, LIBRARY + route,
+                                                 headers={**headers, "Zotero-API-Key": key}, **options)
+            if response.status_code != 401:
+                response.raise_for_status()
+                return response
+            _keys.pop(self.server_id, None)
+        raise PermissionError("Zotero 拒绝写入授权")
+
+    async def create(self, route, data):
+        response = await self.write("POST", route, json=[data])
+        result = response.json()
+        if result.get("failed"):
+            raise ValueError(str(result["failed"]))
+        return result["successful"]["0"]["key"]
+
+    async def collection(self, name):
+        rows = await self.read("/collections/top")
+        matches = [row["key"] for row in rows if row["data"]["name"] == name]
+        if len(matches) > 1:
+            raise ValueError("我的文库存在多个同名顶层集合")
+        if matches:
+            return matches[0]
+        key = await self.create("/collections", {"name": name, "parentCollection": False})
+        saved = await self.read("/collections/" + key)
+        if saved["data"]["name"] != name:
+            raise ValueError("创建后的 Zotero 集合名称不匹配")
+        return key
+
+    async def match(self, record):
+        found = {}
+        doi = _doi(record.doi)
+        for query in dict.fromkeys(filter(None, (doi, record.title))):
+            for row in await self.read("/items/top", q=query, qmode="everything"):
+                found[row["key"]] = row
+        exact = [row for row in found.values() if doi and _doi(row["data"].get("DOI")) == doi]
+        if exact:
+            return exact
+        matches = []
+        first_author = _title(record.authors[0]) if record.authors else ""
+        for row in found.values():
+            data = row["data"]
+            existing_doi = _doi(data.get("DOI"))
+            if _title(data["title"]) != _title(record.title) or (doi and existing_doi and doi != existing_doi):
+                continue
+            if record.year and str(record.year) not in data.get("date", ""):
+                continue
+            creators = data.get("creators", [])
+            if first_author and creators:
+                lead = creators[0]
+                last = _title(lead.get("name", lead.get("lastName", "")))
+                if last and last not in first_author and first_author not in last:
+                    continue
+            matches.append(row)
+        return matches
+
+    async def existing_pdf(self, attachment, record):
+        response = await self.client.get(f"{LIBRARY}/items/{attachment}/file/view/url")
+        if response.status_code != 200:
+            return None
+        url = urlsplit(response.text.strip())
+        if url.scheme != "file" or url.netloc not in {"", "localhost"}:
+            return None
+        try:
+            data = Path(url2pathname(url.path)).read_bytes()
+            if pdf_matches(data, record.title, _doi(record.doi)):
+                return data
+        except (OSError, pymupdf.FileDataError, RuntimeError, IndexError):
+            return None
+        return None
+
+    async def attach(self, key, record):
+        if not (record.file_path and record.full_text_verified):
+            return None
+        path = Path(record.file_path)
+        if not path.is_absolute():
+            raise ValueError("Expected an absolute verified full-text path")
+        content = path.read_bytes()
+        if content.startswith(b"%PDF-"):
+            if not pdf_matches(content, record.title, _doi(record.doi)):
+                raise ValueError("Local PDF title or DOI could not be verified")
+            media = "application/pdf"
+        elif content.startswith((b"CAJ", b"HN", b"KDH")):
+            media = "application/octet-stream"
+        else:
+            raise ValueError("Unknown full-text format")
+        digest = hashlib.md5(content, usedforsecurity=False).hexdigest()
+        children = await self.read(f"/items/{key}/children")
+        stored = [row for row in children if row["data"].get("itemType") == "attachment"]
+        for row in stored:
+            if row["data"].get("md5") == digest:
+                return row["key"]
+            if (row["data"].get("contentType") == "application/pdf"
+                    and row["data"].get("md5")
+                    and await self.existing_pdf(row["key"], record)):
+                return row["key"]
+        source = record.full_text_url or record.url
+        pending = next((row["key"] for row in stored if not row["data"].get("md5")
+                        and row["data"].get("linkMode") == "imported_url"
+                        and row["data"].get("url") == source
+                        and row["data"].get("filename") == path.name), None)
+        child = pending or await self.create("/items", {
+            "itemType": "attachment", "parentItem": key, "linkMode": "imported_url",
+            "title": path.name, "filename": path.name, "url": source, "contentType": media,
+        })
+        route = f"/items/{child}/file"
+        precondition = {"If-None-Match": "*"}
+        reply = (await self.write("POST", route, headers=precondition, data={
+            "md5": digest, "filename": path.name, "filesize": len(content),
+            "mtime": path.stat().st_mtime_ns // 1_000_000,
+        })).json()
+        if not reply.get("exists"):
+            upload_url = urljoin(BASE, reply["url"])
+            parsed = urlsplit(upload_url)
+            if parsed.hostname not in {"localhost", "127.0.0.1", "::1"} or parsed.port != 23119:
+                raise ValueError("Zotero returned a nonlocal upload URL")
+            upload = await self.client.post(upload_url, content=content, headers={"Content-Type": media})
+            upload.raise_for_status()
+            await self.write("POST", route, headers=precondition, data={"upload": reply["uploadKey"]})
+        saved = await self.read(f"/items/{child}")
+        if saved["data"].get("md5") != digest or saved["data"].get("parentItem") != key:
+            raise ValueError("Zotero attachment checksum or parent verification failed")
+        return child
+
+    async def reconcile(self, record, collection):
+        existing = await self.match(record)
+        if len(existing) > 1:
+            raise ValueError("存在多个可能匹配的 Zotero 条目")
+        if not existing:
+            key = await self.create("/items", _entry(record, collection))
+        else:
+            row = existing[0]
+            key = row["key"]
+            memberships = row["data"]["collections"]
+            if collection not in memberships:
+                await self.write("PATCH", f"/items/{key}",
+                                 headers={"If-Unmodified-Since-Version": str(row["version"])},
+                                 json={"collections": [*memberships, collection]})
+        saved = await self.read(f"/items/{key}")
+        if collection not in saved["data"]["collections"]:
+            raise ValueError("Zotero collection membership verification failed")
+        result = {"title": record.title, "item_key": key, "already_exists": bool(existing)}
+        try:
+            result["attachment_key"] = await self.attach(key, record)
+        except (OSError, httpx.HTTPError, ValueError, PermissionError) as error:
+            result["attachment_error"] = str(error)
+        return result
+
+
+async def archive_selection(collection_name: str, records: list[ArchiveRecord]) -> dict:
+    """Create/reuse a My Library collection, reconcile items and verify uploaded original files."""
+    if not collection_name.strip() or any(not record.title.strip() for record in records):
+        raise ValueError("Collection and titles must be nonempty")
+    async with _lock, httpx.AsyncClient(base_url=BASE, trust_env=False, timeout=90,
+                                         headers={"Zotero-Allowed-Request": "1"}) as client:
+        probe = await client.get(LIBRARY + "/collections/top", params={"limit": 1})
+        probe.raise_for_status()
+        server_id = probe.headers.get("Zotero-Server-ID")
+        if not server_id:
+            return {"status": "local_write_api_unavailable", "records": []}
+        library = LocalLibrary(client, server_id)
+        try:
+            collection = await library.collection(collection_name.strip())
+        except PermissionError as error:
+            return {"status": "zotero_authorization_required", "message": str(error), "records": []}
+        results = []
+        for record in records:
+            try:
+                result = await library.reconcile(record, collection)
+            except PermissionError as error:
+                results.append({"title": record.title, "error": str(error)})
+                break
+            except (httpx.HTTPError, ValueError) as error:
+                result = {"title": record.title, "error": str(error)}
+            results.append(result)
+    return {
+        "collection_key": collection,
+        "collection_url": f"zotero://select/library/collections/{collection}",
+        "archived_count": sum(bool(row.get("item_key")) for row in results),
+        "attachment_count": sum(bool(row.get("attachment_key")) for row in results),
+        "records": results,
+    }
+
+
+
+async def reuse_zotero_full_text(record: ArchiveRecord, output_path: str | None = None,
+                                 output_dir: str | None = None) -> dict:
+    """Copy a matching PDF from Zotero. Use output_dir for a title-based filename."""
+    target = pdf_destination(record.title, _doi(record.doi), output_path, output_dir)
+    if target.is_file():
+        try:
+            if pdf_matches(target.read_bytes(), record.title, _doi(record.doi)):
+                return {"full_text_status": "verified", "pdf_path": str(target), "reused": True}
+        except (pymupdf.FileDataError, RuntimeError, IndexError):
+            pass
+        return {"full_text_status": "existing_file_mismatch"}
+    async with httpx.AsyncClient(base_url=BASE, trust_env=False, timeout=10,
+                                 headers={"Zotero-Allowed-Request": "1"}) as client:
+        library = LocalLibrary(client, "")
+        try:
+            matches = await library.match(record)
+            if len(matches) != 1:
+                return {"full_text_status": "zotero_record_not_unique_or_missing"}
+            children = await library.read(f"/items/{matches[0]['key']}/children")
+            for row in children:
+                item = row["data"]
+                if item.get("contentType") != "application/pdf":
+                    continue
+                data = await library.existing_pdf(row["key"], record)
+                if data and save_verified_pdf(data, record.title, _doi(record.doi), target):
+                    return {"full_text_status": "verified", "pdf_path": str(target),
+                            "full_text_url": item.get("url") or record.url,
+                            "reused": True, "attachment_key": row["key"]}
+        except httpx.HTTPError:
+            return {"full_text_status": "zotero_lookup_unavailable"}
+    return {"full_text_status": "zotero_pdf_unavailable"}
