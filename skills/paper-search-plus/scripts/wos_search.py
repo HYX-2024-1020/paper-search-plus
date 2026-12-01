@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel
@@ -136,6 +137,46 @@ async def _record_metadata(page, record):
     })
 
 
+async def wait_for_search_form(page, session, login_wait):
+    """Wait for the form or follow a delayed institution redirect on the same tab."""
+    loop = asyncio.get_running_loop()
+    ready_until = loop.time() + 30
+    login_until = None
+    routed = False
+    requested_form = False
+    foreground = False
+    form = page.locator("#search-option-0")
+    while True:
+        location = urlsplit(page.url)
+        if location.hostname != WOS_HOST:
+            if location.hostname == CLARIVATE_LOGIN_HOST and LOGIN_URL and not routed:
+                routed = True
+                response = await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
+                if failure := response_failure(response):
+                    return failure
+                continue
+            if login_until is None:
+                login_until = loop.time() + login_wait
+                foreground = await bring_to_front(page)
+                print(f"Waiting up to {login_wait}s for WoS sign-in", file=sys.stderr, flush=True)
+            if loop.time() >= login_until:
+                session["keep_open"] = True
+                return {"status": "institutional_login_pending", "host": location.hostname,
+                        "waited_seconds": login_wait, "window_foreground_confirmed": foreground}
+            ready_until = loop.time() + 30
+        elif await form.is_visible():
+            return None
+        elif location.path != "/wos/woscc/basic-search" and not requested_form:
+            requested_form = True
+            response = await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=90000)
+            if failure := response_failure(response):
+                return failure
+            continue
+        elif loop.time() >= ready_until:
+            return {"status": "search_form_unavailable", "host": location.hostname}
+        await asyncio.sleep(0.25)
+
+
 async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO", "UT"] = "TS",
                      year_start: int | None = None, year_end: int | None = None,
                      max_results: int = 10, login_wait: int = 30,
@@ -171,34 +212,24 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
             response = await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=90000)
             if failure := response_failure(response):
                 return failure
-            if urlsplit(page.url).hostname == CLARIVATE_LOGIN_HOST and LOGIN_URL:
-                await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
-        if urlsplit(page.url).hostname != WOS_HOST:
-            foreground = await bring_to_front(page)
-            import sys
-            print(f"Waiting up to {login_wait}s for WoS sign-in", file=sys.stderr, flush=True)
-            try:
-                await page.wait_for_url(lambda url: urlsplit(url).hostname == WOS_HOST,
-                                        wait_until="domcontentloaded", timeout=max(1, login_wait * 1000))
-            except BrowserTimeout:
-                session["keep_open"] = True
-                return {"status": "institutional_login_pending", "host": urlsplit(page.url).hostname,
-                        "waited_seconds": login_wait, "window_foreground_confirmed": foreground}
-        if urlsplit(page.url).path != "/wos/woscc/basic-search":
-            response = await page.goto(SEARCH_URL, wait_until="domcontentloaded")
-            if failure := response_failure(response):
-                return failure
-        try:
-            await page.locator("#search-option-0").wait_for(timeout=30000)
-        except BrowserTimeout:
-            return {"status": "login_required_or_page_unavailable", "host": urlsplit(page.url).hostname}
+        if failure := await wait_for_search_form(page, session, login_wait):
+            return failure
         params = urlencode({"queryJson": json.dumps(rows), "eventMode": "oneClickSearch"})
         response = await page.goto(HOME + "/general-summary?" + params, wait_until="domcontentloaded")
         if failure := response_failure(response):
             return failure
         results = page.get_by_role("heading", name=re.compile(r"[\d,]+ results? from Web of Science Core Collection", re.I))
         empty = page.get_by_text(re.compile(r"^No (?:results|records)(?: found| were found)", re.I))
-        await results.or_(empty).first.wait_for(timeout=60000)
+        try:
+            await results.or_(empty).first.wait_for(timeout=60000)
+        except BrowserTimeout:
+            host = urlsplit(page.url).hostname
+            if host != WOS_HOST:
+                session["keep_open"] = True
+                foreground = await bring_to_front(page)
+                return {"status": "institutional_login_pending", "host": host,
+                        "window_foreground_confirmed": foreground}
+            return {"status": "results_unavailable", "host": host}
         if not await results.count():
             return {"status": "ok", "query": rows, "total": 0, "site_total": 0, "candidates_read": 0,
                     "eligible_count": 0, "pages_read": 1, "papers": []}

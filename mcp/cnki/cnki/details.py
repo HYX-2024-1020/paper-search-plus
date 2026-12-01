@@ -3,11 +3,12 @@ from urllib.parse import urlsplit
 from playwright.async_api import TimeoutError as BrowserTimeout
 
 from .browser import get_context
-from .verification import DEFAULT_WAIT, active, wait_until_clear
+from .verification import DEFAULT_WAIT, active, guard_operation, wait_until_clear
 
 _pending = {}
 
 
+@guard_operation
 async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
     target = urlsplit(detail_url)
     if target.scheme != "https" or not (target.hostname and target.hostname.endswith(".cnki.net")):
@@ -37,6 +38,9 @@ async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
             )].some(el => el.textContent.trim().length > 0)""", timeout=5500)
         except BrowserTimeout:
             pass
+        if await active(page) and not await wait_until_clear(page, captcha_wait):
+            _pending[detail_url] = page
+            return {"status": "verification_required", "verification_required": True}
         result = await page.evaluate(r"""() => {
             const meta = name => document.querySelector('meta[name="' + name + '" i]')?.content?.trim() || null;
             const text = selectors => document.querySelector(selectors)?.textContent?.trim() || null;

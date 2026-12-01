@@ -17,6 +17,7 @@ from zotero_credentials import cached_key, forget_key, remember_key
 
 BASE = "http://127.0.0.1:23119"
 LIBRARY = "/api/users/0"
+AUTHORIZATION_WAIT = 180
 _lock = asyncio.Lock()
 _keys: dict[str, str] = {}
 
@@ -60,8 +61,13 @@ def _entry(record, collection):
         "date": str(record.year) if record.year else "",
         "url": record.url,
         "collections": [collection],
-        "creators": [{"creatorType": "author", "name": name} for name in record.authors if name],
+        "creators": [],
     }
+    for author in record.authors:
+        last, comma, first = author.strip().partition(",")
+        if last:
+            creator = {"lastName": last.strip(), "firstName": first.strip()} if comma and first.strip() else {"name": last}
+            item["creators"].append({"creatorType": "author", **creator})
     if record.doi and record.item_type != "thesis":
         item["DOI"] = _doi(record.doi)
     if record.abstract:
@@ -84,7 +90,7 @@ class LocalLibrary:
         response.raise_for_status()
         return response.json()
 
-    async def write(self, method, route, **options):
+    async def write(self, method, route, *, require_reusable=False, **options):
         headers = {**options.pop("headers", {}), "Zotero-Server-ID": self.server_id}
         for _ in range(2):
             key = _keys.get(self.server_id)
@@ -98,19 +104,20 @@ class LocalLibrary:
                 async def authorize():
                     return await self.client.post("/api/local/authorize",
                                                   headers={"Zotero-Server-ID": self.server_id},
-                                                  json={"appName": "Paper Search Plus"}, timeout=30)
+                                                  json={"appName": "Paper Search Plus"},
+                                                  timeout=AUTHORIZATION_WAIT)
                 try:
-                    async with asyncio.timeout(30):
-                        task = asyncio.create_task(authorize())
-                        try:
-                            done, _ = await asyncio.wait({task}, timeout=0.3)
-                            if not done:
-                                await activate_zotero()
-                                print("Waiting up to 30s for Zotero desktop authorization", file=sys.stderr, flush=True)
-                            response = await task
-                        finally:
-                            if not task.done():
-                                task.cancel()
+                    task = asyncio.create_task(authorize())
+                    try:
+                        done, _ = await asyncio.wait({task}, timeout=0.3)
+                        if not done:
+                            await activate_zotero()
+                            print(f"Waiting up to {AUTHORIZATION_WAIT}s for Zotero desktop authorization",
+                                  file=sys.stderr, flush=True)
+                        response = await task
+                    finally:
+                        if not task.done():
+                            task.cancel()
                 except (TimeoutError, httpx.TimeoutException) as error:
                     raise AuthorizationRequired("Zotero 授权等待超时，请在桌面端授权后续办") from error
                 if response.status_code in (401, 403, 429):
@@ -122,6 +129,10 @@ class LocalLibrary:
                     _keys[self.server_id] = key
                     stored = await asyncio.to_thread(remember_key, self.server_id, key)
                     self.storage = "system_credential_store" if stored else "current_process"
+                else:
+                    self.storage = "single_use"
+                    if require_reusable:
+                        raise AuthorizationRequired("新集合和其中的条目需要分别写入。Zotero 返回单次授权，已在创建空集合前暂停。")
             response = await self.client.request(method, LIBRARY + route,
                                                  headers={**headers, "Zotero-API-Key": key}, **options)
             if response.status_code != 401:
@@ -131,8 +142,8 @@ class LocalLibrary:
             await asyncio.to_thread(forget_key, self.server_id)
         raise AuthorizationRequired("Zotero 拒绝写入授权")
 
-    async def create(self, route, data):
-        response = await self.write("POST", route, json=[data])
+    async def create(self, route, data, *, require_reusable=False):
+        response = await self.write("POST", route, json=[data], require_reusable=require_reusable)
         result = response.json()
         if result.get("failed"):
             raise ValueError(str(result["failed"]))
@@ -145,7 +156,7 @@ class LocalLibrary:
             raise ValueError("我的文库存在多个同名顶层集合")
         if matches:
             return matches[0]
-        key = await self.create("/collections", {"name": name, "parentCollection": False})
+        key = await self.create("/collections", {"name": name, "parentCollection": False}, require_reusable=True)
         saved = await self.read("/collections/" + key)
         if saved["data"]["name"] != name:
             raise ValueError("创建后的 Zotero 集合名称不匹配")
@@ -212,11 +223,20 @@ class LocalLibrary:
         children = await self.read(f"/items/{key}/children")
         stored = [row for row in children if row["data"].get("itemType") == "attachment"]
         for row in stored:
-            if row["data"].get("md5") == digest:
+            data = row["data"]
+            if media == "application/pdf" and data.get("contentType") == media and data.get("md5"):
+                if not await self.existing_pdf(row["key"], record):
+                    continue
+                # Update only the legacy title copied verbatim from our generated filename.
+                old_title = data.get("title") or ""
+                if (old_title == path.name and data.get("md5") == digest and data.get("url") == record.full_text_url
+                        and re.match(r"^(?:[0-9a-f]{9,12}|WOS-\d+) ", old_title)
+                        and (_keys.get(self.server_id) or await asyncio.to_thread(cached_key, self.server_id))):
+                    await self.write("PATCH", f"/items/{row['key']}",
+                                     headers={"If-Unmodified-Since-Version": str(row["version"])},
+                                     json={"title": record.title})
                 return row["key"]
-            if (row["data"].get("contentType") == "application/pdf"
-                    and row["data"].get("md5")
-                    and await self.existing_pdf(row["key"], record)):
+            if media != "application/pdf" and data.get("md5") == digest:
                 return row["key"]
         source = record.full_text_url or record.url
         pending = next((row["key"] for row in stored if not row["data"].get("md5")
@@ -225,7 +245,7 @@ class LocalLibrary:
                         and row["data"].get("filename") == path.name), None)
         child = pending or await self.create("/items", {
             "itemType": "attachment", "parentItem": key, "linkMode": "imported_url",
-            "title": path.name, "filename": path.name, "url": source, "contentType": media,
+            "title": record.title, "filename": path.name, "url": source, "contentType": media,
         })
         route = f"/items/{child}/file"
         precondition = {"If-None-Match": "*"}
@@ -276,7 +296,7 @@ class LocalLibrary:
 
 async def archive_selection(collection_name: str, records: list[ArchiveRecord]) -> dict:
     """Create/reuse a My Library collection, reconcile items and verify uploaded original files."""
-    if not collection_name.strip() or any(not record.title.strip() for record in records):
+    if not collection_name.strip() or not records or any(not record.title.strip() for record in records):
         raise ValueError("Collection and titles must be nonempty")
     async with _lock, httpx.AsyncClient(base_url=BASE, trust_env=False, timeout=90,
                                          headers={"Zotero-Allowed-Request": "1"}) as client:
@@ -294,19 +314,33 @@ async def archive_selection(collection_name: str, records: list[ArchiveRecord]) 
         try:
             collection = await library.collection(collection_name.strip())
         except AuthorizationRequired as error:
-            return {"status": "zotero_authorization_required", "message": str(error), "records": []}
+            return {"status": "zotero_authorization_required", "message": str(error),
+                    "authorization_storage": library.storage, "archived_count": 0,
+                    "attachment_count": 0, "records": []}
+        # A single approved write can add a batch of missing titles to an existing collection.
+        # Reconcile below reads each item back, including partial successes.
+        if len(records) > 1:
+            new = {}
+            for record in records:
+                if not await library.match(record):
+                    identity = _doi(record.doi) or (_title(record.title), record.year)
+                    new.setdefault(identity, _entry(record, collection))
+            entries = list(new.values())
+            for offset in range(0, len(entries), 50):
+                try:
+                    await library.write("POST", "/items", json=entries[offset:offset + 50])
+                except (AuthorizationRequired, httpx.HTTPError):
+                    break
         results = []
         for record in records:
             try:
                 result = await library.reconcile(record, collection)
             except AuthorizationRequired as error:
                 results.append({"title": record.title, "error": str(error), "authorization_required": True})
-                break
+                continue
             except (httpx.HTTPError, ValueError) as error:
                 result = {"title": record.title, "error": str(error)}
             results.append(result)
-            if result.get("authorization_required"):
-                break
     return {
         "status": "zotero_authorization_required" if any(row.get("authorization_required") for row in results)
         else "ok" if all(row.get("item_key") and not row.get("attachment_error") for row in results)

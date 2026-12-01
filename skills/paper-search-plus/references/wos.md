@@ -6,7 +6,7 @@
 
 只检索时返回命中总数及去重后的题名、记录号和链接。指定绝对路径 `output_dir` 会尝试逐条导出原生 RIS。使用 `full_text=true` 时另从 WoS 的全文入口、出版页标出的 PDF 或 DOI 对应的开放来源下载并核验，RIS 导出失败也会尝试全文。返回 `partial` 时分别查看 RIS 状态、`publisher_attempts` 和开放全文查询状态。WoS 收录与出版商全文访问权分别由数据库和出版商提供。
 
-`wos_search` 批量导出时，RIS 与 PDF 使用同一文件名主体，由 WoS 记录号和经 Windows 文件名清理的题名组成。分步调用 `resolve_full_text` 或 `reuse_zotero_full_text` 时传绝对 `output_dir`，工具按 DOI 生成短标识并加上题名，缺 DOI 时以原题名生成短标识。兼容已有调用传入绝对 `output_path` 的用法，两个路径参数只传一个。续办可用报告中的既有 `output_path`，文件通过身份核验后直接复用。
+`wos_search` 批量导出时，RIS 与 PDF 使用同一文件名主体，由 WoS 记录号和经 Windows 文件名清理的题名组成。分步调用 `resolve_full_text` 或 `reuse_zotero_full_text` 时传绝对 `output_dir`，文件名以原始题名开头，末尾用方括号标出区分同名记录的短标识。兼容已有调用传入绝对 `output_path` 的用法，两个路径参数只传一个。续办可用报告中的既有 `output_path`，文件通过身份核验后直接复用。
 
 例如只读检索时传入以下 JSON。
 

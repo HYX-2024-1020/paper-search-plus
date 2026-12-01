@@ -13,8 +13,28 @@ import tomllib
 
 SKILL = Path(__file__).resolve().parents[1]
 INTERACTIVE_WAIT = 30
-PAUSED = {"verification_required", "institutional_login_pending", "cnki_login_pending", "rate_limited",
+PAUSED = {"verification_required", "search_interrupted_by_verification",
+          "institutional_login_pending", "cnki_login_pending", "rate_limited",
           "zotero_authorization_required"}
+
+
+def incomplete_sources(report):
+    pending_sources = []
+    search = report.get("search", {})
+    plans = report.get("plan", {}).get("providers", {})
+    for name in sorted(set(search) | set(plans)):
+        block = search.get(name, {})
+        queries = block.get("queries", {})
+        states = {q.get("state") for q in queries.values()}
+        detail_states = {q.get("state") for q in block.get("details", {}).values()}
+        planned = plans.get(name, {}).get("queries", [])
+        recovered = {q.get("fallback_for") for q in planned if queries.get(q["id"], {}).get("state") == "complete"}
+        unfinished = any(not q.get("fallback_for") and q["id"] not in recovered
+                         and queries.get(q["id"], {}).get("state") != "complete" for q in planned)
+        if (block.get("error") or unfinished or states & {"pending", "blocked"}
+                or detail_states & {"failed", "pending", "blocked"} or ("failed" in states and "complete" not in states)):
+            pending_sources.append(name)
+    return pending_sources
 
 
 def retry_after(result):

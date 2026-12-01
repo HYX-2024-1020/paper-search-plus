@@ -27,7 +27,17 @@
 
 `fallback_for` 引用前面已定义的查询。在候选不足、查询失败或样本与请求排序矛盾时执行补查。保留已跑完的查询，可附加检索轮或提高知网详情上限。检查报告中的网站命中、候选读取、数量、来源筛选和年份冲突。
 
+续办优先处理中断的检索。遇到站点拒绝访问时，保留该库的检查点；访问权限恢复后，可在 `search` 阶段加 `--retry-blocked` 重试对应查询。交付阶段也会沿用仍待验证的站点状态。
+
 ## 交付阶段
+
+程序返回码 3 表示部分交付。查看 `delivery_summary` 中的缺失全文、受阻数据库、同方向待筛候选和 Zotero 回查数。补查后更新选择清单并续跑。用 `research_focus` 保存依据摘要提炼的研究问题或技术进展，执行器将其写入逐篇对照表。
+
+各方向的默认全文目标取首次入选数，补选时保留这个目标。用户指定各方向篇数时，用 `full_text_targets` 按方向填写目标。补查后仍缺原文的题录继续列出。
+
+可在 `selection.json` 增加有序的 `reserves` 数组，字段与 `selected` 相同。每篇备选都要有方向、符合原筛选标准，并通过原数据库证据校验。已有缺口才下载对应备选；重跑复用已启用条目的检查点。未启用的备选不计入最终题录。
+
+交付使用同一任务的 `search-report.json`。执行器逐篇核对 `database_urls` 声明的知网或 WoS 记录链接、题名，以及双方已有的 DOI。找不到匹配题录时，先在对应数据库补查并保存结果。公开全文地址填入 `pdf_url`。
 
 在 `selection.json` 中提供 `topic`、`question`、`criteria` 和 `selected`。可选 `excluded` 用 `title` 和 `reason` 记录关键排除。每篇入选至少给：
 
@@ -35,11 +45,13 @@
 - 核实后的 `doi`、`volume`、`issue`、`pages` 或 `article_number`，按需提供 `abstract` 和可直接下载的授权 `pdf_url`。
 - 宽题每篇填写 `directions` 数组。可附 `publication_date`、`authority` 和简短 `reason`，用于记录正式发表时间、已查证的数据库来源与题录匹配理由。程序也会从本次报告里查找对应来源分面及日期。清单列出各方向入选数与已获全文数。
 
-默认创建或复用与主题同名的 Zotero 集合。可用 `collection_name` 指定集合，或置 `archive: false` 跳过归档。先写题录，再补已核实附件。缺少本地 Zotero 服务时仍生成其他交付物。完整交付保存在报告同级，包含文献清单、单篇与合并 RIS、`sources/` 和报告自身。
+默认创建或复用与主题同名的 Zotero 集合。可用 `collection_name` 指定集合，或置 `archive: false` 跳过归档。尝试获取全文后合并提交题录和已核实附件，再逐篇核对集合归属。缺少本地 Zotero 服务时仍生成其他交付物。完整交付保存在报告同级，包含文献清单、单篇与合并 RIS、`sources/` 和报告自身。
 
 ```sh
 python -X utf8 skills/paper-search-plus/scripts/workflow.py search --input search-plan.json --report search-report.json
 python -X utf8 skills/paper-search-plus/scripts/workflow.py deliver --input selection.json --report search-report.json
 ```
 
-使用装有 MCP 依赖的虚拟环境。默认读取 Codex 用户配置，可用 `--project` 选择工作区配置，或用 `--mcp-config` 指向安装生成的 stdio JSON 或 TOML。两个阶段可以共用一个报告。根据待办重跑同一命令，已完成的查询和已核验文件会复用。新增可公开访问的 PDF 来源时更新 `selection.json`。如果原来源已恢复可用，用 `--retry-missing` 重试曾不可获取的文件。
+只有 Zotero 写入受阻时，授权恢复后运行同一命令并将阶段改为 `archive`。这会复核现有文件、条目和附件，不重新访问知网或 WoS。返回码反映本阶段的 `stage_status`；`status` 反映整轮交付。现有附件全部入库时，归档阶段可完成，整轮仍会列出缺少的原文。
+
+使用装有 MCP 依赖的虚拟环境。默认读取 Codex 用户配置，可用 `--project` 选择工作区配置，或用 `--mcp-config` 指向安装生成的 stdio JSON 或 TOML。两个阶段共用同一份检索证据报告。根据待办重跑同一命令，已完成的查询和已核验文件会复用。新增可公开访问的 PDF 来源时更新 `selection.json`。如果原来源已恢复可用，用 `--retry-missing` 重试曾不可获取的文件。

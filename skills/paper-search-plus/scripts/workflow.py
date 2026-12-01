@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-from provider import INTERACTIVE_WAIT, PAUSED, SKILL, connect, finish_cnki_login, invoke, retry_after, write_report
+from provider import INTERACTIVE_WAIT, PAUSED, SKILL, connect, finish_cnki_login, incomplete_sources, invoke, retry_after, write_report
 
 SUCCESS = {"ok", "partial", "zero_hits"}
 
@@ -23,7 +23,7 @@ def needs_supplement(result, minimum):
             or result.get("status") not in SUCCESS)
 
 
-async def search_provider(name, spec, project, config_path, plan, state, save):
+async def search_provider(name, spec, project, config_path, plan, state, save, retry_blocked=False):
     registry = spec["operations"]
     query_states = state.setdefault("queries", {})
     details = state.setdefault("details", {})
@@ -37,10 +37,15 @@ async def search_provider(name, spec, project, config_path, plan, state, save):
                 result = await finish_cnki_login(action, params, result, call_cnki)
             return result
 
-        for query in plan["queries"]:
+        if not retry_blocked and any(q.get("state") == "blocked" for q in query_states.values()):
+            return
+        # Resume a stopped query before retrying earlier failures or opening a new search.
+        queries = sorted(plan["queries"], key=lambda q: query_states.get(q["id"], {}).get("state")
+                         not in {"pending", "blocked"})
+        for query in queries:
             query_id = query["id"]
             prior = query_states.get(query_id, {})
-            if prior.get("state") in {"complete", "skipped", "blocked"}:
+            if prior.get("state") in {"complete", "skipped"}:
                 continue
             if prior.get("retry_at") and datetime.now(timezone.utc) < datetime.fromisoformat(prior["retry_at"]):
                 return
@@ -51,10 +56,12 @@ async def search_provider(name, spec, project, config_path, plan, state, save):
                     save()
                     continue
             params = dict(query["parameters"])
-            params["captcha_wait" if name == "cnki" else "login_wait"] = INTERACTIVE_WAIT
+            params.setdefault("captcha_wait" if name == "cnki" else "login_wait", INTERACTIVE_WAIT)
             print(f"{name} {query_id}", file=sys.stderr, flush=True)
             result = await run("search", params)
             status = result.get("status")
+            if status == "login_required_or_page_unavailable" and result.get("host") not in {None, "www.webofscience.com"}:
+                status = result["status"] = "institutional_login_pending"
             if status is None:
                 status = result["status"] = "ok" if result.get("success") else "search_unconfirmed"
             phase = ("pending" if status in PAUSED else "complete" if status in SUCCESS
@@ -96,7 +103,7 @@ async def search_provider(name, spec, project, config_path, plan, state, save):
                 return
 
 
-async def search(plan, report, project, config_path, providers, save):
+async def search(plan, report, project, config_path, providers, save, retry_blocked=False):
     previous = report.get("plan")
     if previous:
         if any(previous.get(key) != plan.get(key) for key in previous if key not in {"providers", "directions"}):
@@ -137,7 +144,7 @@ async def search(plan, report, project, config_path, providers, save):
     async def run_provider(name, block):
         state = all_states.setdefault(name, {})
         try:
-            await search_provider(name, providers[name], project, config_path, block, state, save)
+            await search_provider(name, providers[name], project, config_path, block, state, save, retry_blocked)
         except (ExceptionGroup, OSError, RuntimeError, ValueError) as error:
             state["error"] = str(error)
             save()
@@ -147,13 +154,14 @@ async def search(plan, report, project, config_path, providers, save):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("search", "deliver"))
+    parser.add_argument("stage", choices=("search", "deliver", "archive"))
     parser.add_argument("--input", required=True, type=Path, help="Search plan or reviewed selection JSON")
     parser.add_argument("--report", required=True, type=Path, help="Path to search-report.json")
     configuration = parser.add_mutually_exclusive_group()
     configuration.add_argument("--project", type=Path, help="Optional Codex project overriding MCP configuration")
     configuration.add_argument("--mcp-config", type=Path, help="Explicit stdio MCP JSON or TOML configuration")
     parser.add_argument("--retry-missing", action="store_true", help="Try previously unavailable full texts again")
+    parser.add_argument("--retry-blocked", action="store_true", help="Resume a previously denied search after access is restored")
     args = parser.parse_args()
     data = read_json(args.input)
     path = args.report.resolve()
@@ -166,12 +174,25 @@ def main():
         write_report(path, report)
 
     if args.stage == "search":
-        asyncio.run(search(data, report, args.project, args.mcp_config, providers, save))
+        asyncio.run(search(data, report, args.project, args.mcp_config, providers, save, args.retry_blocked))
     else:
         from workflow_delivery import deliver
         asyncio.run(deliver(data, report, path.parent, args.project, args.mcp_config, providers, save,
-                            args.retry_missing))
-    print(json.dumps({"report": str(path), "stage": args.stage}, ensure_ascii=False))
+                            args.retry_missing, archive_only=args.stage == "archive"))
+    result = {"report": str(path), "stage": args.stage}
+    if args.stage == "search":
+        result["pending_sources"] = incomplete_sources(report)
+        result["stage_status"] = "partial" if result["pending_sources"] else "complete"
+    if args.stage in {"deliver", "archive"}:
+        result.update(report["delivery_summary"])
+        result["stage_status"] = result["status"]
+        if args.stage == "archive":
+            reconciled = (result["archive_status"] == "ok" and result["archived"] == result["selected"]
+                          and result["attachments"] == result["verified_files"])
+            result["stage_status"] = "complete" if reconciled else "partial"
+    print(json.dumps(result, ensure_ascii=False))
+    if result.get("stage_status") == "partial":
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

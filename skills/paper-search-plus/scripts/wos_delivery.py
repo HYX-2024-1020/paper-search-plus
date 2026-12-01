@@ -1,5 +1,6 @@
 """Export live WoS records and resolve authorized PDF sources."""
 import hashlib
+from html.parser import HTMLParser
 import os
 from pathlib import Path
 import re
@@ -25,7 +26,22 @@ def delivery_stem(title: str, doi: str | None = None, accession: str | None = No
     else:
         identity = doi.strip().casefold() if doi else title.strip()
         identifier = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
-    return f"{identifier} {safe_title}" if safe_title else identifier
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\.", safe_title, re.I):
+        safe_title = "_" + safe_title
+    return f"{safe_title} [{identifier}]" if safe_title else identifier
+
+
+class ArticlePDFLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "meta" and (fields.get("name") or "").lower() == "citation_pdf_url":
+            self.links.append(fields.get("content"))
+        elif tag == "link" and fields.get("type") == "application/pdf":
+            self.links.append(fields.get("href"))
 
 
 def pdf_destination(title: str, doi: str | None, output_path: str | None,
@@ -36,7 +52,14 @@ def pdf_destination(title: str, doi: str | None, output_path: str | None,
         directory = Path(output_dir)
         if not directory.is_absolute():
             raise ValueError("An absolute output directory is required")
-        return directory / (delivery_stem(title, doi) + ".pdf")
+        stem = delivery_stem(title, doi)
+        target = directory / (stem + ".pdf")
+        if not target.exists() and stem.endswith("]"):
+            label, identifier = stem[:-1].rsplit(" [", 1)
+            old = directory / (identifier + " " + label + ".pdf")
+            if old.is_file():
+                return old
+        return target
     destination = Path(output_path)
     if not destination.is_absolute() or destination.suffix.lower() != ".pdf":
         raise ValueError("An absolute PDF path is required")
@@ -88,7 +111,7 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
     errors = set()
     attempted = set()
     async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
-        async def attempt(url):
+        async def attempt(url, *, landing=False):
             if not url or url in attempted or urlsplit(url).scheme != "https":
                 return None
             attempted.add(url)
@@ -98,17 +121,28 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                         errors.add(response.status_code)
                         return None
                     data = bytearray()
+                    html_page = landing and "html" in response.headers.get("content-type", "").lower()
                     async for block in response.aiter_bytes():
                         data.extend(block)
-                        if (len(data) >= 5 and not data.startswith(b"%PDF-")) or len(data) > MAX_PDF_BYTES:
+                        if html_page:
+                            if len(data) >= 512_000 or b"</head>" in block.lower():
+                                break
+                        elif (len(data) >= 5 and not data.startswith(b"%PDF-")) or len(data) > MAX_PDF_BYTES:
                             break
+                if html_page:
+                    parser = ArticlePDFLinks()
+                    parser.feed(data.decode(response.encoding or "utf-8", errors="replace"))
+                    for link in parser.links:
+                        if link and (found := await attempt(urljoin(str(response.url), link))):
+                            return found
+                    return None
                 if len(data) <= MAX_PDF_BYTES and save_verified_pdf(bytes(data), title, doi, destination):
                     return {"full_text_status": "verified", "pdf_path": str(destination),
                             "full_text_url": str(response.url), "verification_basis": "first_page_title_or_doi"}
             except (httpx.HTTPError, pymupdf.FileDataError, RuntimeError, IndexError):
                 return None
 
-        result = await attempt(publisher_url)
+        result = await attempt(publisher_url, landing=True)
         if result:
             return result
         if doi:
@@ -128,10 +162,15 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                     result = await attempt(location.get("pdf_url"))
                     if result:
                         return result
+            for location in locations:
+                if location.get("is_oa"):
+                    result = await attempt(location.get("landing_page_url"), landing=True)
+                    if result:
+                        return result
         else:
             oa_lookup = "doi_missing"
     return {"full_text_status": "authorized_pdf_unavailable", "http_statuses": sorted(errors),
-            "open_access_lookup": oa_lookup}
+            "open_access_lookup": oa_lookup, "attempted_urls": sorted(attempted)}
 
 
 async def article_links(page, publisher=False):

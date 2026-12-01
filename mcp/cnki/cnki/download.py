@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from typing import Optional, Dict, Tuple
 
 from .browser import get_context
-from .verification import DEFAULT_WAIT, active as _detect_captcha, wait_until_clear
+from .verification import DEFAULT_WAIT, active as _detect_captcha, guard_operation, wait_until_clear
 
 PDF_DIR = os.getenv("PDF_DIR", str(Path(__file__).resolve().parent.parent / "downloads"))
 
@@ -186,6 +186,10 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
         is_captcha = await _detect_captcha(page)
     except Exception:
         pass
+    if is_captcha:
+        await wait_until_clear(page, 0)
+        return {"success": False, "captcha": True, "verification_required": True,
+                "status": "verification_required", "file_path": ""}
     return {
         "success": False, "captcha": is_captcha,
         "file_path": "", "file_name": "", "format": fmt,
@@ -198,6 +202,7 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
 _pending_downloads = {}
 
 
+@guard_operation
 async def download_paper(
     detail_url: str,
     title: Optional[str] = None,
@@ -211,7 +216,7 @@ async def download_paper(
     验证码处理策略：
     - 若下载过程中（导航后或点击按钮后）检测到人机验证，
       自动暂停并在控制台提示用户在浏览器窗口中手动完成验证。
-    - 验证通过后自动重新导航并重试一次。
+    - 验证通过后先等待当前页面的下载事件。仍有验证则保留标签页，暂停后续请求。
     - captcha_wait=0 可关闭等待，直接返回失败。
 
     Args:
@@ -246,6 +251,11 @@ async def download_paper(
         return result
 
     except Exception as e:
+        if not page.is_closed() and await _detect_captcha(page):
+            await wait_until_clear(page, 0)
+            _pending_downloads[detail_url] = page
+            return {"success": False, "captcha": True, "verification_required": True,
+                    "status": "verification_required", "file_path": ""}
         return {
             "success": False, "captcha": False,
             "file_path": "", "file_name": "", "format": "",

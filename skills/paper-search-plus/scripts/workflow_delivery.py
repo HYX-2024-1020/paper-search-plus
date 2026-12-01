@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import pymupdf
 
-from provider import INTERACTIVE_WAIT, PAUSED, connect, finish_cnki_login, invoke, retry_after
+from provider import INTERACTIVE_WAIT, PAUSED, incomplete_sources, connect, finish_cnki_login, invoke, retry_after
 from wos_delivery import delivery_stem, pdf_matches
 
 ARCHIVE_FIELDS = ("title", "authors", "year", "source", "url", "item_type", "doi", "abstract",
@@ -50,9 +50,50 @@ def record_id(paper):
     return (paper.get("doi") or "").casefold() or f"{title}:{paper['year']}"
 
 
+def validate_database_evidence(papers, report):
+    providers = {"cnki", "wos"}
+    candidates = {}
+    for provider, block in report.get("search", {}).items():
+        if provider not in providers:
+            continue
+        for query in block.get("queries", {}).values():
+            for row in query.get("result", {}).get("papers", []):
+                if row.get("url") and row.get("title"):
+                    candidates.setdefault((provider, row["url"]), []).append(row)
+
+    def normalized_title(value):
+        return re.sub(r"\W", "", value.casefold())
+
+    def normalized_doi(value):
+        return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (value or "").strip().casefold())
+
+    for paper in papers:
+        links = [(provider, url) for provider, url in paper["database_urls"].items() if provider in providers]
+        if not links:
+            raise ValueError(f"缺少知网或 WoS 检索记录：{paper['title']}")
+        title = normalized_title(paper["title"])
+        doi = normalized_doi(paper.get("doi"))
+        for provider, url in links:
+            rows = candidates.get((provider, url), ())
+            matching = [row for row in rows if normalized_title(row["title"]) == title]
+            detail = report.get("search", {}).get(provider, {}).get("details", {}).get(url, {}).get("result", {})
+            known_dois = {normalized_doi(row.get("doi")) for row in matching}
+            if (detail.get("status") == "ok" and detail.get("doi")
+                    and normalized_title(detail.get("title") or "") == title):
+                known_dois = {normalized_doi(detail["doi"])}
+            known_dois.discard("")
+            if not matching or (doi and known_dois and doi not in known_dois):
+                raise ValueError(f"检索报告中找不到匹配的 {provider} 题录：{paper['title']}。请在原数据库补查。")
+
+
 def ris(paper):
     citation = [("TY", RIS_TYPES[paper["item_type"]]), ("TI", paper["title"])]
     citation.extend(("AU", name) for name in paper["authors"])
+    database_urls = paper.get("database_urls", {})
+    if match := re.search(r"/full-record/(WOS:\d+)(?:[/?#]|$)", database_urls.get("wos", "")):
+        citation.extend([("DB", "Web of Science Core Collection"), ("AN", match[1])])
+    if database_urls.get("cnki"):
+        citation.append(("DB", "CNKI"))
     citation.extend((tag, paper.get(key)) for tag, key in
                     (("PY", "year"), ("T2", "source"), ("DO", "doi"), ("UR", "url"),
                      ("VL", "volume"), ("IS", "issue"), ("AB", "abstract")))
@@ -81,14 +122,100 @@ def source_metadata(report):
                 elif name == "wos":
                     authority = row.get("source_index") or result.get("source_index")
                     if authority:
-                        meta["sources"].append(f"WoS 核心合集索引 {authority}")
+                        basis = "单篇题录" if row.get("source_index") else "检索结果分面"
+                        meta["sources"].append(f"WoS {authority}（{basis}）")
                 meta["date"] = row.get("publication_date") or meta["date"]
+                if row.get("citations") is not None:
+                    meta["citations"] = row["citations"]
     return records
 
 
-def inventory(report, directory):
+def delivery_summary(report):
+    selection = report["selection"]
+    items = report["delivery"]
+    papers = selection["selected"]
+    missing = [p for p in papers if items[record_id(p)].get("full_text", {}).get("status") != "verified"]
+    archive = report.get("zotero", {})
+    full = len(papers) - len(missing)
+    archived = archive.get("archived_count", 0)
+    attached = archive.get("attachment_count", 0)
+    enabled = selection.get("archive") is not False
+    pending_sources = incomplete_sources(report)
+    targets = report.get("full_text_targets", {})
+    gaps = {}
+    for direction in sorted(set(targets) | {d for p in missing for d in p.get("directions", [])}):
+        group = [p for p in papers if direction in p.get("directions", [])]
+        obtained = sum(items[record_id(p)].get("full_text", {}).get("status") == "verified" for p in group)
+        needed = targets.get(direction, len(group)) - obtained
+        if needed > 0:
+            gaps[direction] = needed
+    seen = {p["title"].casefold() for p in papers + selection.get("reserves", []) + selection.get("excluded", [])}
+    candidates = []
+    for name, plan in report.get("plan", {}).get("providers", {}).items():
+        queries = report.get("search", {}).get(name, {}).get("queries", {})
+        for query in plan.get("queries", []):
+            if query.get("direction") not in gaps:
+                continue
+            result = queries.get(query["id"], {}).get("result", {})
+            for row in result.get("papers", []):
+                if row.get("url") and row.get("title") and row["title"].casefold() not in seen:
+                    seen.add(row["title"].casefold())
+                    candidates.append({"direction": query["direction"], "database": name,
+                                       "title": row["title"], "url": row["url"]})
+    complete = not missing and not gaps and not pending_sources and (not enabled or
+               (archive.get("status") == "ok" and archived == len(papers) and attached == full))
+    return {"status": "complete" if complete else "partial", "selected": len(papers), "verified_files": full,
+            "archived": archived, "attachments": attached, "archive_requested": enabled,
+            "archive_status": archive.get("status", "pending"), "authorization_storage": archive.get("authorization_storage"),
+            "pending_sources": pending_sources,
+            "direction_full_text_shortfall": gaps, "same_direction_candidates_for_review": candidates,
+            "missing_full_text": [{"title": p["title"], "directions": p.get("directions", [])} for p in missing]}
+
+
+def inventory(report, directory, summary=None):
     selection, items = report["selection"], report["delivery"]
     lines = [f"# {selection['topic']}", "", selection["question"], "", selection["criteria"], ""]
+    summary = summary or delivery_summary(report)
+    phase = {"complete": "已完成", "partial": "部分交付", "in_progress": "交付中"}[summary["status"]]
+    lines.extend([f"**{phase}**　入选 {summary['selected']} 篇，核验全文 {summary['verified_files']} 份。", ""])
+    if summary["archive_requested"]:
+        lines.extend([f"Zotero 回查：条目 {summary['archived']} 篇，附件 {summary['attachments']} 份。"
+                      f"归档状态：{summary['archive_status']}。", ""])
+        if summary["archive_status"] == "zotero_authorization_required":
+            reason = (report.get("zotero", {}).get("message") or
+                      ("Zotero 返回了单次授权。" if summary["authorization_storage"] == "single_use"
+                       else "Zotero 等待写入授权。"))
+            lines.extend([f"{reason} 续办时运行 `archive` 阶段，在 Zotero 中选择“始终允许”可复用授权。", ""])
+    source_evidence = source_metadata(report)
+    lines.extend(["## 逐篇对照", "", "| 题名与记录 | 方向 | 刊物与类型 | 权威性依据（已核实收录） | "
+                  "前沿性线索（发表时间、研究内容） | 同库被引 | 全文 | Zotero |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- |"])
+    for paper in selection["selected"]:
+        item = items[record_id(paper)]
+        links = [(name, url) for name, url in paper["database_urls"].items() if name in {"cnki", "wos"}]
+        metas = [(name, source_evidence.get((name, url), {})) for name, url in links]
+        indexes = dict.fromkeys(label for _, meta in metas for label in meta.get("sources", []))
+        cites = [f"{name} {meta['citations']}" for name, meta in metas if "citations" in meta]
+        focus = paper.get("research_focus")
+        if not focus and paper.get("abstract"):
+            sentences = re.split(r"(?<=[。.!?])\s+|(?<=。)", paper["abstract"].strip())
+            focus = next((s for s in sentences if re.search(
+                r"\b(we (?:propose|present|introduce|review)|this (?:paper|study|survey))\b|本文|本研究",
+                s, re.I)), sentences[0])
+        archive_row = item.get("archive", {})
+        archive_label = "待归档" if summary["archive_requested"] else "未请求"
+        if summary["archive_requested"] and archive_row.get("item_key"):
+            archive_label = "条目和附件已回查" if archive_row.get("attachment_key") else "题录已回查"
+            if archive_row.get("attachment_error"):
+                archive_label += "，附件待处理"
+        cells = [f"[{paper['title']}]({links[0][1]})" if links else paper["title"],
+                 "、".join(paper.get("directions", [])), f"{paper['source']} · {paper['type_label']}",
+                 "、".join(indexes) or "未核实",
+                 f"{paper.get('publication_date') or paper['year']} · {focus or '研究内容待核实'}",
+                 "、".join(cites) or "未知", "已核验" if item.get("full_text", {}).get("status") == "verified" else "待获取",
+                 archive_label]
+        lines.append("| " + " | ".join(" ".join(str(c).split()).replace("|", r"\|") for c in cells) + " |")
+    lines.append("")
     directions = report.get("plan", {}).get("directions") or selection.get("directions", [])
     if directions:
         lines.extend(["## 方向覆盖", "", "| 方向 | 知网入选 | WoS 入选 | 去重入选 | 核验全文 |",
@@ -118,7 +245,6 @@ def inventory(report, directory):
         lines.extend(["", "各轮可能返回同一篇论文。命中数取自页面，可用数仅覆盖实际读取的候选。", "",
                       "[完整检索与续办记录](search-report.json)", ""])
     entries = []
-    source_evidence = source_metadata(report)
     for paper in selection["selected"]:
         item = items[record_id(paper)]
         metadata = [source_evidence.get(pair, {}) for pair in paper["database_urls"].items()]
@@ -131,7 +257,8 @@ def inventory(report, directory):
             f"## {paper['title']}", "",
             f"{paper['source']} · {paper['year']} · {paper['type_label']} · "
             f"{' / '.join(paper['database_urls'])}", "",
-            f"- **来源类别与索引**　{'、'.join(filters) or paper.get('authority') or '题录未确认'}",
+            f"- 作者　{'；'.join(paper['authors'])}",
+            f"- **来源类别与索引**　{'、'.join(filters) or '数据库题录未确认'}",
             f"- **发表时间**　{publication}",
             f"- DOI　{paper.get('doi') or '未核实'}",
             f"- RIS　[单篇题录]({quote(item['ris_path'])})",
@@ -140,8 +267,8 @@ def inventory(report, directory):
             lines.append(f"- 方向　{'、'.join(paper['directions'])}")
         if paper.get("reason"):
             lines.append(f"- 入选依据　{paper['reason']}")
-        if path := item.get("full_text", {}).get("path"):
-            lines.append(f"- 全文　[已核验原文]({quote(Path(path).relative_to(directory).as_posix())})")
+        if item.get("full_text", {}).get("status") == "verified" and (path := item["full_text"].get("path")):
+            lines.append(f"- 全文　[已核验原文]({quote(Path(path).resolve().relative_to(directory.resolve()).as_posix())})")
         else:
             status = item.get("full_text", {}).get("status", "待办")
             lines.append(f"- 全文　{FULL_TEXT_STATUS.get(status, status)}")
@@ -191,7 +318,7 @@ async def download(paper, source_dir, provider_call, paused):
         status = result.get("full_text_status") or result.get("status") or (
             "downloaded" if result.get("success") else "download_unavailable"
         )
-        result["status"] = status
+        result.update(status=status, provider=name, operation=action)
         path = result.get("pdf_path") or result.get("file_path")
         if path and verified(path, paper, source_dir):
             return {"status": "verified", "path": path, "url": result.get("full_text_url") or
@@ -242,17 +369,22 @@ async def download(paper, source_dir, provider_call, paused):
         if status and status["status"] in PAUSED | {"cnki_waiting_on_previous_record", "wos_waiting_on_previous_record"}:
             return {"status": status["status"], "retry_at": retry_after(status), "retry_provider": name,
                     "attempts": attempts}
-    return {"status": "full_text_unavailable", "attempts": attempts}
+    return {"status": "full_text_unavailable", "routes_checked": True, "attempts": attempts}
 
 
-async def deliver(selection, report, directory, project, config_path, providers, save, retry_missing=False):
-    papers = selection["selected"]
+async def deliver(selection, report, directory, project, config_path, providers, save, retry_missing=False,
+                  archive_only=False):
+    papers = list(selection["selected"])
+    reserves = list(selection.get("reserves", []))
+    selection = {**selection, "selected": papers, "reserves": reserves.copy()}
+    if archive_only and (not report.get("delivery") or selection.get("archive") is False):
+        raise ValueError("归档续办需要本次交付的检查点和已启用的 Zotero 归档。")
     if not papers or not selection["question"].strip() or not selection["criteria"].strip():
         raise ValueError("A bibliographic selection, search question and criteria are required")
     directions = report.get("plan", {}).get("directions") or selection.get("directions", [])
     ids = set()
     titles = set()
-    for paper in papers:
+    for paper in papers + reserves:
         identity = record_id(paper)
         title_year = (re.sub(r"\W", "", paper["title"].casefold()), paper["year"])
         if identity in ids or title_year in titles:
@@ -265,19 +397,48 @@ async def deliver(selection, report, directory, project, config_path, providers,
             raise ValueError(f"Assign {paper['title']} to at least one declared direction")
         ids.add(identity)
         titles.add(title_year)
+    validate_database_evidence(papers + reserves, report)
+    targets = report.setdefault("full_text_targets", {})
+    for direction in directions:
+        targets.setdefault(direction, sum(direction in p.get("directions", []) for p in papers))
+    for direction, target in selection.get("full_text_targets", {}).items():
+        if direction not in directions or type(target) is not int or target < 0:
+            raise ValueError(f"Invalid full text target for {direction}")
+        targets[direction] = target
     old_selection = {record_id(paper): paper for paper in report.get("selection", {}).get("selected", [])}
+    # A previously promoted record remains selected on resume, even after the gap closes.
+    resumed = [p for p in reserves if record_id(p) in old_selection]
+    papers.extend(resumed)
+    reserves = [p for p in reserves if record_id(p) not in old_selection]
+    selection["reserves"] = reserves.copy()
     report["selection"] = selection
     old_items = report.get("delivery", {})
+    if archive_only and any(record_id(p) not in old_items for p in papers):
+        raise ValueError("归档续办只能使用已交付题录。请先交付新增论文。")
     items = report["delivery"] = {record_id(paper): old_items.get(record_id(paper), {}) for paper in papers}
     source_dir = directory / "sources"
-    for paper in papers:
-        item = items[record_id(paper)]
+
+    def checkpoint(final=False):
+        summary = delivery_summary(report)
+        if not final:
+            summary["status"] = "in_progress"
+        report["delivery_summary"] = summary
+        inventory(report, directory, summary)
+        save()
+
+    def export_record(paper):
+        item = items.setdefault(record_id(paper), {})
         stem = delivery_stem(paper["title"], paper.get("doi") or sha256(record_id(paper).encode()).hexdigest())
         target = directory / "ris" / (stem + ".ris")
+        if previous_ris := item.get("ris_path"):
+            previous_path = (directory / previous_ris).resolve()
+            if previous_path.parent == (directory / "ris").resolve() and previous_path.is_file():
+                target = previous_path
         text_file(target, ris(paper))
         item["ris_path"] = target.relative_to(directory).as_posix()
-    save()
-    inventory(report, directory)
+    for paper in papers:
+        export_record(paper)
+    checkpoint()
 
     async with AsyncExitStack() as stack:
         sessions = {}
@@ -305,12 +466,8 @@ async def deliver(selection, report, directory, project, config_path, providers,
                                 if key in previous_archive})
             for paper in papers:
                 item = items[record_id(paper)]
-                previous = item.get("archive", {})
                 full_text = item.get("full_text", {})
                 has_file = verified(full_text.get("path"), paper, source_dir)
-                if (previous.get("collection_name") == collection and previous.get("item_key")
-                        and (not has_file or previous.get("attachment_key"))):
-                    continue
                 record = {key: paper[key] for key in ARCHIVE_FIELDS if paper.get(key) is not None}
                 record.setdefault("pages", paper.get("article_number"))
                 if has_file:
@@ -322,8 +479,10 @@ async def deliver(selection, report, directory, project, config_path, providers,
                 })
                 archive.update({key: value for key, value in result.items() if key != "records"})
                 rows = result.get("records", [])
-                for index, (item, _) in enumerate(pending):
+                for index, (item, record) in enumerate(pending):
                     row = rows[index] if index < len(rows) else None
+                    if row and row.get("title") != record["title"]:
+                        row = {"status": "archive_response_mismatch"}
                     item["archive"] = {"collection_name": collection, **(
                         row or {"status": result.get("status", "archive_pending")}
                     )}
@@ -331,20 +490,34 @@ async def deliver(selection, report, directory, project, config_path, providers,
                 archive["status"] = "ok"
             archive["archived_count"] = sum(bool(item.get("archive", {}).get("item_key")) for item in items.values())
             archive["attachment_count"] = sum(bool(item.get("archive", {}).get("attachment_key")) for item in items.values())
-            save()
-            inventory(report, directory)
 
-        if selection.get("archive") is not False:
-            await archive_items()
-
-        paused = set()
-        new_files = False
-        for paper in papers:
+        # Search and delivery may run in different MCP processes. Retain the site's
+        # pending interaction across stages while still allowing DOI/Zotero lookups.
+        paused = {name for name, block in report.get("search", {}).items()
+                  if any(entry.get("state") in {"pending", "blocked"}
+                         and (entry.get("result", {}).get("status") in PAUSED or entry.get("state") == "blocked")
+                         for section in ("queries", "details") for entry in block.get(section, {}).values())}
+        for paper in papers if archive_only else papers + reserves:
+            if record_id(paper) not in items:
+                gaps = delivery_summary(report)["direction_full_text_shortfall"]
+                if not any(direction in gaps for direction in paper.get("directions", [])):
+                    continue
+                papers.append(paper)
+                selection["reserves"].remove(paper)
+                export_record(paper)
+                checkpoint()
             item = items[record_id(paper)]
             previous = item.get("full_text", {})
             if verified(previous.get("path"), paper, source_dir):
+                previous["status"] = "verified"
+                continue
+            if archive_only:
+                if previous.get("status") == "verified":
+                    item["full_text"] = {**previous, "status": "local_file_unverified"}
                 continue
             if (not retry_missing and previous.get("status") == "full_text_unavailable"
+                    and (previous.get("routes_checked") or any(
+                        a.get("operation") in {"download", "search"} for a in previous.get("attempts", [])))
                     and old_selection.get(record_id(paper)) == paper):
                 continue
             if previous.get("retry_at"):
@@ -352,11 +525,8 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     paused.add(previous.get("retry_provider", "cnki"))
                     continue
             item["full_text"] = await download(paper, source_dir, provider_call, paused)
-            new_files |= item["full_text"]["status"] == "verified"
-            save()
-            inventory(report, directory)
+            checkpoint()
 
-        if new_files and archive.get("status") in {"ok", "partial"}:
+        if selection.get("archive") is not False:
             await archive_items()
-        save()
-        inventory(report, directory)
+        checkpoint(final=True)

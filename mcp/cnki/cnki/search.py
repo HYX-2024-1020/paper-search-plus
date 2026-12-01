@@ -14,9 +14,11 @@ import re
 from typing import List, Dict, Optional, Literal
 from urllib.parse import urlsplit
 
+from playwright.async_api import Error as BrowserError
+
 from .browser import get_context
 from .quality import observed_order
-from .verification import DEFAULT_WAIT, active as _detect_captcha, wait_until_clear
+from .verification import DEFAULT_WAIT, active as _detect_captcha, guard_operation, wait_until_clear
 
 # 检索入口页
 _SEARCH_HOME = "https://kns.cnki.net/kns8s/"
@@ -61,6 +63,8 @@ async def _apply_source_category(page, category):
     else:
         await checkbox.check(timeout=4000)
     for _ in range(24):
+        if await _detect_captcha(page):
+            break
         if await checkbox.count() == 1 and await checkbox.is_checked():
             after = await _result_signature(page)
             if after != before and (after[1] or after[0] == 0):
@@ -150,6 +154,8 @@ async def _fill_and_search(page, query: str) -> str:
     # 点检索按钮（失败则回车兜底）
     clicked = False
     for sel in _BUTTON_SELECTORS:
+        if await _detect_captcha(page):
+            return "verification_required"
         try:
             if await page.locator(sel).count() > 0:
                 await page.locator(sel).first.click()
@@ -158,6 +164,8 @@ async def _fill_and_search(page, query: str) -> str:
         except Exception:
             pass
     if not clicked:
+        if await _detect_captcha(page):
+            return "verification_required"
         try:
             await page.press(_INPUT_SELECTORS[0], "Enter")
         except Exception:
@@ -255,26 +263,24 @@ async def _try_navigate_search(page, query: str, year_start: int, year_end: int,
         except Exception:
             return "fail"
 
-    # 无需刷新验证页。通过后优先接收原表单返回的结果，必要时补交一次。
-    for attempt in range(2):
-        if await _detect_captcha(page):
-            if not await wait_until_clear(page, captcha_wait):
-                return "verification_required"
-        if any([await page.locator(sel).first.is_visible() for sel in _RESULT_MARKERS]):
-            break
+    if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
+        return "verification_required"
+    markers = page.locator(", ".join(_RESULT_MARKERS)).first
+    if not await markers.is_visible():
         status = await (_professional_search(page, query) if search_mode == "professional"
                         else _fill_and_search(page, query))
-        if await _detect_captcha(page):
-            if attempt == 1:
-                if not await wait_until_clear(page, captcha_wait):
+        if status == "verification_required" or await _detect_captcha(page):
+            if not await wait_until_clear(page, captcha_wait):
+                return "verification_required"
+            try:
+                await markers.wait_for(state="visible", timeout=4000)
+            except BrowserError:
+                if await _detect_captcha(page):
+                    await wait_until_clear(page, 0)
                     return "verification_required"
-                if not any([await page.locator(sel).first.is_visible() for sel in _RESULT_MARKERS]):
-                    return "fail"
-                break
-            continue
-        if status != "ok":
+                return "search_interrupted_by_verification"
+        elif status != "ok":
             return status
-        break
 
     # 限定文献类型（期刊/学位论文）
     selected = await _restrict_to_db(page, db)
@@ -295,12 +301,16 @@ async def _descending_sort(locator) -> bool:
 async def _click_sort(page, sort_by: str) -> bool:
     """点击排序按钮（'citations' 或 'time'），等待结果重新加载。返回是否成功点击。"""
     for sel in _SORT_SELECTORS.get(sort_by, []):
+        if await _detect_captcha(page):
+            break
         try:
             loc = page.locator(sel).first
             if await loc.count() > 0 and await loc.is_visible(timeout=2000):
                 if not await _descending_sort(loc):
                     await loc.click(timeout=3500)
                 for _ in range(12):
+                    if await _detect_captcha(page):
+                        return False
                     if await _descending_sort(loc):
                         return True
                     await asyncio.sleep(0.25)
@@ -425,6 +435,7 @@ async def _search_page(ctx, key):
     return await ctx.new_page()
 
 
+@guard_operation
 async def search_papers(
     query: str,
     year_start: int = 2018,
@@ -527,6 +538,9 @@ async def search_papers(
         source_filter = None
         if source_index:
             source_filter = await _apply_source_category(page, source_index)
+            if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
+                status = "verification_required"
+                return {"success": False, "status": status, "verification_required": True, "papers": []}
             if source_filter["status"] != "confirmed":
                 return {"success": False, "status": source_filter["status"], "papers": [],
                         "source_index": source_index, "source_filter": source_filter}
@@ -543,6 +557,9 @@ async def search_papers(
                 site_sort = await _selected(relevance)
         else:
             site_sort = await _click_sort(page, sort_by)
+        if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
+            status = "verification_required"
+            return {"success": False, "status": status, "verification_required": True, "papers": []}
         total_text = await page.locator("body").inner_text()
         total = re.search(r"共找到\s*([\d,]+)\s*条结果", total_text)
         total = int(total[1].replace(",", "")) if total else None
@@ -621,6 +638,12 @@ async def search_papers(
             "count": len(papers),
             "papers": papers,
         }
+    except BrowserError:
+        if not page.is_closed() and await _detect_captcha(page):
+            await wait_until_clear(page, 0)
+            status = "verification_required"
+            return {"success": False, "status": status, "verification_required": True, "papers": []}
+        raise
     finally:
         page.remove_listener("response", observe_response)
         if status == "verification_required":
@@ -629,6 +652,7 @@ async def search_papers(
             await page.close()
 
 
+@guard_operation
 async def search_multi_sort(
     query: str,
     year_start: int = 2018,
@@ -701,6 +725,9 @@ async def search_multi_sort(
         # ── 按引用量排序 ──────────────────────────────────────────
         if top_n_by_citations > 0:
             clicked = await _click_sort(page, "citations")
+            if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
+                status = "verification_required"
+                return {"success": False, "status": status, "verification_required": True, "papers": []}
             sort_used["citations"] = clicked
             raw = await _extract_rows(page, top_n_by_citations * 3)
             raw = [p for p in raw if _matching_type(p, db_code, confirmed_site_type)]
@@ -713,6 +740,9 @@ async def search_multi_sort(
         # ── 按发表时间排序 ────────────────────────────────────────
         if top_n_by_time > 0:
             clicked = await _click_sort(page, "time")
+            if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
+                status = "verification_required"
+                return {"success": False, "status": status, "verification_required": True, "papers": []}
             sort_used["time"] = clicked
             raw = await _extract_rows(page, top_n_by_time * 3)
             raw = [p for p in raw if _matching_type(p, db_code, confirmed_site_type)]

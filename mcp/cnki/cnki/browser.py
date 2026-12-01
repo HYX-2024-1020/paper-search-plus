@@ -38,15 +38,14 @@ async def _context_alive(ctx: BrowserContext) -> bool:
 
     仅访问 `.pages` 属性不可靠：上下文/浏览器已关闭时该属性仍可读取，
     不抛异常（这会导致后续 new_page 报 "context has been closed"）。
-    用 `ctx.browser` 的连接态 + 一次轻量的 new_page/close 真实探测。
+    通过浏览器本地上下文调用确认存活，避免反复创建可见空白页。
     """
     try:
         browser = ctx.browser
         if browser is not None and not browser.is_connected():
             return False
-        # 真实探测：能开/关一个空白页才算活
-        probe = await ctx.new_page()
-        await probe.close()
+        # This calls the browser process without navigating or reading the site's cookies.
+        await ctx.cookies("https://context-check.invalid/")
         return True
     except Exception:
         return False
