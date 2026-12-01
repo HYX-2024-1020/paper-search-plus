@@ -136,6 +136,7 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
 
 async def article_links(page, publisher=False):
     if publisher:
+        scope = page
         metadata = await page.locator(
             'meta[name="citation_pdf_url" i], link[type="application/pdf"], a[href$=".pdf" i]'
         ).evaluate_all(
@@ -143,10 +144,12 @@ async def article_links(page, publisher=False):
         )
         pattern = r"\b(?:PDF|Download article)\b|下载全文|PDF下载"
     else:
+        # Linked papers elsewhere on the page have their own full-text links.
+        scope = page.locator("app-full-record-links")
         metadata = []
         pattern = (r"^Full Text$|Full Text (?:at|from) Publisher|View at Publisher|Publisher Full Text|"
                    r"Full Text Options|Find It|View PDF|Download PDF|Free Full Text")
-    urls = await page.get_by_role("link", name=re.compile(pattern, re.I)).evaluate_all(
+    urls = await scope.get_by_role("link", name=re.compile(pattern, re.I)).evaluate_all(
         "links => links.map(link => link.getAttribute('href'))"
     )
     targets = [urljoin(page.url, link) for link in metadata + urls if link and not link.startswith("#")]
@@ -161,7 +164,7 @@ async def save_pdf(page, record, destination, doi):
 
     async def fetch(url, referer):
         if url in tried:
-            return None, False
+            return None, None
         tried.add(url)
         attempt = {"host": urlsplit(url).hostname}
         attempts.append(attempt)
@@ -171,48 +174,50 @@ async def save_pdf(page, record, destination, doi):
                 attempt.update(http_status=response.status, host=urlsplit(response.url).hostname)
                 if not response.ok:
                     attempt["result"] = "http_error"
-                    return None, False
+                    return None, None
                 media = response.headers.get("content-type", "").lower()
                 size = response.headers.get("content-length", "")
                 if "application/pdf" in media or "application/octet-stream" in media:
                     if size.isdigit() and int(size) > MAX_PDF_BYTES:
                         attempt["result"] = "file_too_large"
-                        return None, False
+                        return None, None
                     data = await response.body()
                     if len(data) <= MAX_PDF_BYTES and save_verified_pdf(data, record["title"], doi, destination):
                         attempt["result"] = "verified"
                         return {"full_text_status": "verified", "pdf_path": str(destination),
-                                "full_text_url": response.url, "publisher_attempts": attempts}, False
+                                "full_text_url": response.url, "publisher_attempts": attempts}, None
                     attempt["result"] = "pdf_identity_unverified"
-                    return None, False
+                    return None, None
                 attempt["result"] = "article_page_without_pdf"
-                return None, "html" in media
+                return None, response.url if "html" in media else None
             finally:
                 await response.dispose()
         except (BrowserError, pymupdf.FileDataError, RuntimeError, IndexError):
             attempt["result"] = "request_failed"
-            return None, False
+            return None, None
 
-    urls = await article_links(page)
+    urls = (await article_links(page))[:3]
     if not urls:
-        menu = page.get_by_role("button", name=re.compile(r"^(?:Full Text|Full Text Options)$", re.I)).first
+        menu = page.locator("app-full-record-links").get_by_role(
+            "button", name=re.compile(r"^(?:Full Text|Full Text Options)$", re.I)
+        ).first
         if await menu.count():
             try:
                 await menu.click(timeout=4000)
-                urls = await article_links(page)
+                urls = (await article_links(page))[:3]
             except BrowserError:
                 pass
     if doi:
         urls.append("https://doi.org/" + quote(doi, safe="/"))
-    for url in list(dict.fromkeys(urls))[:4]:
-        result, is_article = await fetch(url, page.url)
+    for url in dict.fromkeys(urls):
+        result, article_url = await fetch(url, page.url)
         if result:
             return result
-        if not is_article:
+        if not article_url or urlsplit(article_url).scheme != "https":
             continue
         tab = await page.context.new_page()
         try:
-            await tab.goto(url, referer=page.url, wait_until="domcontentloaded", timeout=12000)
+            await tab.goto(article_url, referer=page.url, wait_until="domcontentloaded", timeout=12000)
             for pdf_url in (await article_links(tab, publisher=True))[:3]:
                 result, _ = await fetch(pdf_url, tab.url)
                 if result:
