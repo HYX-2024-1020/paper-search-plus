@@ -54,7 +54,11 @@
       }
     },
     "source_filters": {
-      "EI": "知网结果页 EI 来源筛选"
+      "EI": "知网来源类别 EI",
+      "北大核心": "知网来源类别 北大核心",
+      "CSCD": "知网来源类别 CSCD",
+      "CSSCI": "知网来源类别 CSSCI",
+      "SCI": "知网来源类别 SCI"
     },
     "guide": "references/cnki.md"
   },

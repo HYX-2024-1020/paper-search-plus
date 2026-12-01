@@ -99,8 +99,11 @@ async def search_provider(name, spec, project, config_path, plan, state, save):
 async def search(plan, report, project, config_path, providers, save):
     previous = report.get("plan")
     if previous:
-        if any(previous.get(key) != plan.get(key) for key in previous if key != "providers"):
+        if any(previous.get(key) != plan.get(key) for key in previous if key not in {"providers", "directions"}):
             raise ValueError("Keep the existing question and scope when adding queries")
+        old_directions = previous.get("directions", [])
+        if old_directions and plan.get("directions", [])[:len(old_directions)] != old_directions:
+            raise ValueError("Append new directions without removing or relabeling existing directions")
         for name, old in previous["providers"].items():
             new = plan["providers"].get(name, {})
             if (new.get("queries", [])[:len(old["queries"])] != old["queries"]
@@ -108,12 +111,27 @@ async def search(plan, report, project, config_path, providers, save):
                 raise ValueError(f"Append to the existing {name} queries without editing them")
     report["plan"] = plan
     all_states = report.setdefault("search", {})
+    directions = plan.get("directions", [])
+    if (not isinstance(directions, list) or any(not isinstance(name, str) or not name.strip() for name in directions)
+            or len(directions) != len(set(directions))):
+        raise ValueError("Directions must be distinct nonempty labels")
     for name, block in plan["providers"].items():
-        known = set()
+        known = {}
+        covered = set()
         for query in block["queries"]:
-            if query["id"] in known or query.get("fallback_for", "") not in known | {""}:
+            parent = query.get("fallback_for")
+            if query["id"] in known or (parent and parent not in known):
                 raise ValueError(f"Duplicate query id or invalid fallback in {name}")
-            known.add(query["id"])
+            known[query["id"]] = query.get("direction")
+            if directions:
+                if query.get("direction") not in directions:
+                    raise ValueError(f"Query {query['id']} must name a declared direction")
+                if parent and known[parent] != query["direction"]:
+                    raise ValueError(f"Fallback {query['id']} must stay in its original direction")
+                if not parent:
+                    covered.add(query["direction"])
+        if covered != set(directions):
+            raise ValueError(f"Missing primary queries for {name}: {sorted(set(directions) - covered)}")
     save()
 
     async def run_provider(name, block):

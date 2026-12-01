@@ -14,7 +14,6 @@ import pymupdf
 from provider import INTERACTIVE_WAIT, PAUSED, connect, finish_cnki_login, invoke, retry_after
 from wos_delivery import delivery_stem, pdf_matches
 
-EVIDENCE_FIELDS = ("method", "validation", "authority", "frontier", "reason", "evidence_level")
 ARCHIVE_FIELDS = ("title", "authors", "year", "source", "url", "item_type", "doi", "abstract",
                   "volume", "issue", "pages")
 RIS_TYPES = {"journalArticle": "JOUR", "conferencePaper": "CONF", "thesis": "THES", "preprint": "UNPB"}
@@ -64,9 +63,43 @@ def ris(paper):
     return "".join(f"{tag}  - {' '.join(str(value).split())}\n" for tag, value in citation if value) + "ER  - \n"
 
 
+def source_metadata(report):
+    records = {}
+    for name, block in report.get("search", {}).items():
+        for query in block.get("queries", {}).values():
+            result = query.get("result", {})
+            for row in result.get("papers", []):
+                if not row.get("url"):
+                    continue
+                meta = records.setdefault((name, row["url"]), {"sources": [], "date": None})
+                if name == "cnki":
+                    authority = row.get("source_category")
+                    if not authority and (result.get("source_filter") or {}).get("status") == "confirmed":
+                        authority = result["source_filter"]["label"]
+                    if authority:
+                        meta["sources"].append(f"知网来源类别 {authority}")
+                elif name == "wos":
+                    authority = row.get("source_index") or result.get("source_index")
+                    if authority:
+                        meta["sources"].append(f"WoS 核心合集索引 {authority}")
+                meta["date"] = row.get("publication_date") or meta["date"]
+    return records
+
+
 def inventory(report, directory):
     selection, items = report["selection"], report["delivery"]
     lines = [f"# {selection['topic']}", "", selection["question"], "", selection["criteria"], ""]
+    directions = report.get("plan", {}).get("directions") or selection.get("directions", [])
+    if directions:
+        lines.extend(["## 方向覆盖", "", "| 方向 | 知网入选 | WoS 入选 | 去重入选 | 核验全文 |",
+                      "| --- | ---: | ---: | ---: | ---: |"])
+        for direction in directions:
+            group = [paper for paper in selection["selected"] if direction in paper.get("directions", [])]
+            cnki = sum("cnki" in paper["database_urls"] for paper in group)
+            wos = sum("wos" in paper["database_urls"] for paper in group)
+            downloaded = sum(items[record_id(paper)].get("full_text", {}).get("status") == "verified" for paper in group)
+            lines.append(f"| {direction} | {cnki} | {wos} | {len(group)} | {downloaded} |")
+        lines.extend(["", "一篇论文可以覆盖多个方向，题录与全文按篇去重。", ""])
     if report.get("search"):
         lines.extend(["## 检索记录概览", "",
                       "| 来源与检索轮 | 页面命中 | 候选读取 | 硬筛选后可用 | 返回 | 样本排序 |",
@@ -85,17 +118,28 @@ def inventory(report, directory):
         lines.extend(["", "各轮可能返回同一篇论文。命中数取自页面，可用数仅覆盖实际读取的候选。", "",
                       "[完整检索与续办记录](search-report.json)", ""])
     entries = []
+    source_evidence = source_metadata(report)
     for paper in selection["selected"]:
         item = items[record_id(paper)]
+        metadata = [source_evidence.get(pair, {}) for pair in paper["database_urls"].items()]
+        filters = list(dict.fromkeys(value for meta in metadata for value in meta.get("sources", [])))
+        candidates = [str(meta["date"]) for meta in metadata if meta.get("date")]
+        publication = paper.get("publication_date") or next(
+            (date for date in candidates if str(paper["year"]) in date), paper["year"]
+        )
         lines.extend([
             f"## {paper['title']}", "",
             f"{paper['source']} · {paper['year']} · {paper['type_label']} · "
             f"{' / '.join(paper['database_urls'])}", "",
-            *[f"- **{label}**　{paper[key]}" for key, label in zip(
-                EVIDENCE_FIELDS, ("方法", "验证结果", "来源依据", "前沿性依据", "入选理由", "证据层级"))],
+            f"- **来源类别与索引**　{'、'.join(filters) or paper.get('authority') or '题录未确认'}",
+            f"- **发表时间**　{publication}",
             f"- DOI　{paper.get('doi') or '未核实'}",
             f"- RIS　[单篇题录]({quote(item['ris_path'])})",
         ])
+        if paper.get("directions"):
+            lines.append(f"- 方向　{'、'.join(paper['directions'])}")
+        if paper.get("reason"):
+            lines.append(f"- 入选依据　{paper['reason']}")
         if path := item.get("full_text", {}).get("path"):
             lines.append(f"- 全文　[已核验原文]({quote(Path(path).relative_to(directory).as_posix())})")
         else:
@@ -179,10 +223,6 @@ async def download(paper, source_dir, provider_call, paused):
             cnki_status = attempts[-1]
         else:
             cnki_status = {"status": "cnki_waiting_on_previous_record"}
-    if not paper.get("pdf_url") and paper.get("doi"):
-        result = await attempt("wos", "resolve_full_text", public)
-        if result:
-            return result
     wos_status = None
     if match := re.search(r"/full-record/(WOS:\d+)$", paper["database_urls"].get("wos", "")):
         if "wos" not in paused:
@@ -194,16 +234,22 @@ async def download(paper, source_dir, provider_call, paused):
             wos_status = attempts[-1]
         else:
             wos_status = {"status": "wos_waiting_on_previous_record"}
-    for status in (cnki_status, wos_status):
+    if not paper.get("pdf_url") and paper.get("doi") and not (wos_status or {}).get("open_access_lookup"):
+        result = await attempt("wos", "resolve_full_text", public)
+        if result:
+            return result
+    for name, status in (("cnki", cnki_status), ("wos", wos_status)):
         if status and status["status"] in PAUSED | {"cnki_waiting_on_previous_record", "wos_waiting_on_previous_record"}:
-            return {"status": status["status"], "retry_at": retry_after(status), "attempts": attempts}
+            return {"status": status["status"], "retry_at": retry_after(status), "retry_provider": name,
+                    "attempts": attempts}
     return {"status": "full_text_unavailable", "attempts": attempts}
 
 
 async def deliver(selection, report, directory, project, config_path, providers, save, retry_missing=False):
     papers = selection["selected"]
     if not papers or not selection["question"].strip() or not selection["criteria"].strip():
-        raise ValueError("A reviewed selection, question and criteria are required")
+        raise ValueError("A bibliographic selection, search question and criteria are required")
+    directions = report.get("plan", {}).get("directions") or selection.get("directions", [])
     ids = set()
     titles = set()
     for paper in papers:
@@ -211,10 +257,12 @@ async def deliver(selection, report, directory, project, config_path, providers,
         title_year = (re.sub(r"\W", "", paper["title"].casefold()), paper["year"])
         if identity in ids or title_year in titles:
             raise ValueError("Merge duplicate papers and retain all database URLs before delivering")
-        if (any(not str(paper.get(key) or "").strip() for key in (*EVIDENCE_FIELDS, "title", "source", "type_label", "url"))
+        if (any(not str(paper.get(key) or "").strip() for key in ("title", "source", "type_label", "url"))
                 or not paper.get("database_urls") or not paper.get("authors")
                 or paper.get("item_type") not in RIS_TYPES or not isinstance(paper.get("year"), int)):
-            raise ValueError(f"Missing bibliographic or screening evidence for {paper['title']}")
+            raise ValueError(f"Missing bibliographic metadata for {paper['title']}")
+        if directions and (not paper.get("directions") or set(paper["directions"]) - set(directions)):
+            raise ValueError(f"Assign {paper['title']} to at least one declared direction")
         ids.add(identity)
         titles.add(title_year)
     old_selection = {record_id(paper): paper for paper in report.get("selection", {}).get("selected", [])}
@@ -301,7 +349,7 @@ async def deliver(selection, report, directory, project, config_path, providers,
                 continue
             if previous.get("retry_at"):
                 if datetime.now(timezone.utc) < datetime.fromisoformat(previous["retry_at"]):
-                    paused.add("cnki")
+                    paused.add(previous.get("retry_provider", "cnki"))
                     continue
             item["full_text"] = await download(paper, source_dir, provider_call, paused)
             new_files |= item["full_text"]["status"] == "verified"

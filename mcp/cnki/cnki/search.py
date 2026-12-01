@@ -21,6 +21,53 @@ from .verification import DEFAULT_WAIT, active as _detect_captcha, wait_until_cl
 # 检索入口页
 _SEARCH_HOME = "https://kns.cnki.net/kns8s/"
 
+SOURCE_CATEGORIES = {
+    "EI": ("EI", "EI来源期刊"),
+    "北大核心": ("北大核心", "中文核心期刊", "北大核心期刊"),
+    "CSCD": ("CSCD", "CSCD来源期刊"),
+    "CSSCI": ("CSSCI", "CSSCI来源期刊"),
+    "SCI": ("SCI", "SCI来源期刊"),
+}
+
+
+async def _result_signature(page):
+    body = await page.locator("body").inner_text()
+    match = re.search(r"共找到\s*([\d,]+)\s*条结果", body)
+    if not match and any(marker in body for marker in _NO_RESULT_TEXTS):
+        total = 0
+    else:
+        total = int(match[1].replace(",", "")) if match else None
+    rows = await page.locator(".result-table-list tbody tr").evaluate_all(
+        "rows => rows.slice(0, 5).map(row => row.querySelector('td.name a')?.getAttribute('href') || row.innerText)"
+    )
+    return total, rows
+
+
+async def _apply_source_category(page, category):
+    aliases = SOURCE_CATEGORIES[category]
+    checkbox = page.locator(", ".join(f'input[type=checkbox][title="{label}"]' for label in aliases))
+    if await checkbox.count() != 1:
+        # Some views expose the option through its associated label.
+        label = re.compile(r"^(?:" + "|".join(map(re.escape, aliases)) + r")(?:\s*\([\d,]+\))?$")
+        checkbox = page.get_by_role("checkbox", name=label)
+    if await checkbox.count() != 1:
+        return {"status": "source_filter_unavailable", "label": category}
+    if await checkbox.is_checked():
+        return {"status": "confirmed", "label": category, "basis": "site_checkbox"}
+    before = await _result_signature(page)
+    anchor = checkbox.locator("..").locator("a").first
+    if await anchor.count() and await anchor.is_visible():
+        await anchor.click(timeout=4000)
+    else:
+        await checkbox.check(timeout=4000)
+    for _ in range(24):
+        if await checkbox.count() == 1 and await checkbox.is_checked():
+            after = await _result_signature(page)
+            if after != before and (after[1] or after[0] == 0):
+                return {"status": "confirmed", "label": category, "basis": "site_checkbox_and_results_refresh"}
+        await asyncio.sleep(0.25)
+    return {"status": "source_filter_unconfirmed", "label": category}
+
 # 检索框 / 检索按钮选择器
 _INPUT_SELECTORS = ["input#txt_search", "input.search-input", "input[name='kw']"]
 _BUTTON_SELECTORS = ["input.search-btn", ".search-btn", "button.search-btn"]
@@ -411,6 +458,10 @@ async def search_papers(
     """
     if not query.strip() or year_start > year_end or not 1 <= max_results <= 250 or not 1 <= max_pages <= 10:
         raise ValueError("Invalid query, year range, result limit or page limit")
+    if source_index:
+        source_index = source_index.strip().upper()
+        if source_index not in SOURCE_CATEGORIES:
+            raise ValueError("Unsupported CNKI source category: " + source_index)
     ctx = await get_context()
     key = (query, year_start, year_end, db_code, source_index, search_mode, sort_by)
     page = await _search_page(ctx, key)
@@ -473,23 +524,17 @@ async def search_papers(
             }
 
         confirmed_site_type = status == "ok"
+        source_filter = None
         if source_index:
-            if source_index.upper() != "EI":
-                raise ValueError("目前支持 EI 来源筛选")
-            box = page.locator('input[type=checkbox][title="EI"]')
-            if await box.count() != 1:
-                return {"success": False, "papers": [], "message": "当前结果页没有唯一 EI 来源选项"}
-            # Clicking the source facet applies it immediately.
-            facet = box.locator("..").locator("a").first
-            first_before = await page.locator(".result-table-list tbody tr").first.inner_text()
-            await facet.click()
-            for _ in range(32):
-                await page.wait_for_timeout(250)
-                row = page.locator(".result-table-list tbody tr").first
-                if await row.count() and await row.inner_text() != first_before:
-                    break
-            if not await box.is_checked() or not await row.count() or await row.inner_text() == first_before:
-                return {"success": False, "papers": [], "message": "EI 筛选结果未确认"}
+            source_filter = await _apply_source_category(page, source_index)
+            if source_filter["status"] != "confirmed":
+                return {"success": False, "status": source_filter["status"], "papers": [],
+                        "source_index": source_index, "source_filter": source_filter}
+            filtered_total, filtered_rows = await _result_signature(page)
+            if filtered_total == 0 and not filtered_rows:
+                return {"success": True, "status": "zero_hits", "query": query, "papers": [],
+                        "source_index": source_index, "source_filter": source_filter,
+                        "site_total": 0, "count": 0, "candidates_read": 0, "eligible_count": 0}
         if sort_by == "relevance":
             relevance = page.locator("#orderList li#FFD:visible")
             site_sort = bool(await relevance.count()) and await _selected(relevance)
@@ -546,6 +591,9 @@ async def search_papers(
             papers.sort(key=lambda p: p["year"], reverse=True)
         for paper in papers:
             paper["document_type"] = db_code
+            if source_filter:
+                paper["source_category"] = source_filter["label"]
+                paper["source_category_evidence"] = source_filter["basis"]
         papers = papers[:max_results]
         return {
             "success": status == "ok",
@@ -554,6 +602,7 @@ async def search_papers(
             "query": query,
             "search_mode": search_mode,
             "source_index": source_index,
+            "source_filter": source_filter,
             "document_type_confirmed": db_code if (typed or confirmed_site_type) else None,
             "document_type_evidence": "site_facet" if confirmed_site_type else "result_row",
             "site_total": total,

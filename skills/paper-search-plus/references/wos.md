@@ -4,7 +4,7 @@
 
 通过 `provider.py wos search` 或 MCP 调用 `wos_search`。传入 query，可选 field（TS 主题、TI 题名、DO DOI、AU 作者、SO 来源、UT 记录号）、year_start、year_end 和 max_results。登录通过 Playwright 专用浏览器配置保存。需要机构登录时，在浏览器里使用已有权限登录。设置 `WOS_LOGIN_URL` 可指定机构入口。默认等待 30 秒，返回 WoS 后继续。超时返回 `institutional_login_pending`，持续运行的 MCP 会保留浏览器，登录后重跑原查询。
 
-可在一次 search 调用中组合任务。只检索时返回命中总数及去重后的题名、记录号和链接。指定绝对路径 output_dir 后逐条导出 WoS 原生 RIS，指定 full_text=true 后按 DOI 获取并核验开放 PDF，指定 collection_name 则继续归档到 Zotero。返回 partial 时检查每条记录的 delivery_error、full_text_status 或 archive。默认只检索。WoS 查询使用学校订阅网页；OpenAlex 仅用于定位同 DOI 的开放副本。
+只检索时返回命中总数及去重后的题名、记录号和链接。指定绝对路径 `output_dir` 会尝试逐条导出原生 RIS。使用 `full_text=true` 时另从 WoS 的全文入口、出版页标出的 PDF 或 DOI 对应的开放来源下载并核验，RIS 导出失败也会尝试全文。返回 `partial` 时分别查看 RIS 状态、`publisher_attempts` 和开放全文查询状态。WoS 收录与出版商全文访问权分别由数据库和出版商提供。
 
 `wos_search` 批量导出时，RIS 与 PDF 使用同一文件名主体，由 WoS 记录号和经 Windows 文件名清理的题名组成。分步调用 `resolve_full_text` 或 `reuse_zotero_full_text` 时传绝对 `output_dir`，工具按 DOI 生成短标识并加上题名，缺 DOI 时以原题名生成短标识。兼容已有调用传入绝对 `output_path` 的用法，两个路径参数只传一个。续办可用报告中的既有 `output_path`，文件通过身份核验后直接复用。
 
@@ -51,9 +51,9 @@ Codex 中可用仓库虚拟环境执行 `scripts/provider.py wos check` 和 `scr
 
 archive_selection 接受 collection_name 及 records，可同时归档 CNKI 和 WoS 记录。每条传 title、authors（姓名数组）、year、source、url、item_type，按需补 doi、abstract、已核验的绝对 file_path、full_text_url 和 full_text_verified。正式会议用 conferencePaper；综述用 journalArticle；用户要求补充的学位论文及预印本分别用 thesis、preprint。缺全文也可写题录。
 
-调用使用 Zotero 10 的本地写入接口，写操作按 Zotero 提示授权。个人文库中已匹配的条目检查目标集合与附件 MD5，按需补缺，保留现有集合归属。返回父条目键、已核验附件键及集合链接。历史 wos_archive 入口保留原有单篇期刊 RIS 与 PDF 调用。
+调用使用 Zotero 10 本地写入接口。Zotero 授予的持久密钥按本地文库标识保存在系统凭据库，供 MCP 和命令行重启后复用。单次授权只允许一次写操作，后续写入保存待办，一批至多发起一次授权请求。系统凭据库不可用时，当前进程仍可复用持久密钥。个人文库中已匹配的条目检查目标集合与附件 MD5，按需补缺，保留现有集合归属。历史 wos_archive 入口保留原有单篇期刊 RIS 与 PDF 调用。
 
-本地 API 读写、授权及文件上传机制见 [Zotero 本地 API](https://www.zotero.org/support/dev/web_api/v3/local_api)。
+Zotero 桌面端的本地持久密钥按文库和客户端使用。旧版运行时若已丢失手里的密钥，首次写入需要 Zotero 新签发一次。密钥会在明确失效后移除。 [Zotero 本地 API](https://www.zotero.org/support/dev/web_api/v3/local_api)
 
 
 归档前可用 reuse_zotero_full_text 复用 Zotero 原文。传归档题录 record 和当前任务的绝对 output_dir。返回已核实的附件键、原文出处和任务目录文件路径。首次写入授权由 Zotero 负责，持久 MCP 进程可复用该次授权会话内的凭证。

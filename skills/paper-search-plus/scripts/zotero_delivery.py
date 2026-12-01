@@ -13,6 +13,7 @@ from pydantic import BaseModel
 import pymupdf
 from cnki.foreground import activate_zotero
 from wos_delivery import pdf_destination, pdf_matches, save_verified_pdf
+from zotero_credentials import cached_key, forget_key, remember_key
 
 BASE = "http://127.0.0.1:23119"
 LIBRARY = "/api/users/0"
@@ -75,6 +76,8 @@ class LocalLibrary:
     def __init__(self, client, server_id):
         self.client = client
         self.server_id = server_id
+        self.requested_authorization = False
+        self.storage = None
 
     async def read(self, route, **params):
         response = await self.client.get(LIBRARY + route, params=params)
@@ -85,7 +88,13 @@ class LocalLibrary:
         headers = {**options.pop("headers", {}), "Zotero-Server-ID": self.server_id}
         for _ in range(2):
             key = _keys.get(self.server_id)
+            if not key and (key := await asyncio.to_thread(cached_key, self.server_id)):
+                self.storage = "system_credential_store"
+                _keys[self.server_id] = key
             if not key:
+                if self.requested_authorization:
+                    raise AuthorizationRequired("本次单次授权已用完。后续写入已暂停，未重复弹窗。")
+                self.requested_authorization = True
                 async def authorize():
                     return await self.client.post("/api/local/authorize",
                                                   headers={"Zotero-Server-ID": self.server_id},
@@ -105,18 +114,21 @@ class LocalLibrary:
                 except (TimeoutError, httpx.TimeoutException) as error:
                     raise AuthorizationRequired("Zotero 授权等待超时，请在桌面端授权后续办") from error
                 if response.status_code in (401, 403, 429):
-                    raise AuthorizationRequired("Zotero 写入尚未授权或授权请求受限")
+                    raise AuthorizationRequired(f"Zotero 写入授权请求未获批准（HTTP {response.status_code}）")
                 response.raise_for_status()
                 authorization = response.json()
                 key = authorization["key"]
                 if authorization.get("remember"):
                     _keys[self.server_id] = key
+                    stored = await asyncio.to_thread(remember_key, self.server_id, key)
+                    self.storage = "system_credential_store" if stored else "current_process"
             response = await self.client.request(method, LIBRARY + route,
                                                  headers={**headers, "Zotero-API-Key": key}, **options)
             if response.status_code != 401:
                 response.raise_for_status()
                 return response
             _keys.pop(self.server_id, None)
+            await asyncio.to_thread(forget_key, self.server_id)
         raise AuthorizationRequired("Zotero 拒绝写入授权")
 
     async def create(self, route, data):
@@ -299,6 +311,7 @@ async def archive_selection(collection_name: str, records: list[ArchiveRecord]) 
         "status": "zotero_authorization_required" if any(row.get("authorization_required") for row in results)
         else "ok" if all(row.get("item_key") and not row.get("attachment_error") for row in results)
         else "partial",
+        "authorization_storage": library.storage,
         "collection_key": collection,
         "collection_url": f"zotero://select/library/collections/{collection}",
         "archived_count": sum(bool(row.get("item_key")) for row in results),

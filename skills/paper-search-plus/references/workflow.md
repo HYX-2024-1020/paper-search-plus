@@ -1,10 +1,12 @@
 # 检索和交付工作流
 
-完整任务使用 `scripts/workflow.py`。Agent 负责根据初步样本拆解主题、撰写检索计划、阅读证据和决定入选。执行器以每个查询、详情、全文和 Zotero 条目为续办单位。只查请求可直接使用 MCP。
+完整任务使用 `scripts/workflow.py`。Agent 根据摸底结果列方向，撰写检索计划，并依据题录匹配、数据库索引和日期筛选。执行器以每个查询、详情、全文和 Zotero 条目为续办单位。只查请求可直接使用 MCP。
 
 ## 检索阶段
 
 在任务目录准备 UTF-8 `search-plan.json`。提供 `topic`、`question`、`scope` 和 `providers`。每个库的 `queries` 按执行顺序排列，`id` 唯一，`parameters` 与该库的 [工具登记](../providers.json) 一致。知网可用 `details_limit` 指定需核对的不同题录数。WoS 用 `document_types` 请求题录类型核验，或用 `include_details` 读取摘要。把范围、方法、工况和关键指标拆成多个检索轮。
+
+宽题用 `directions` 列出主要方向，每条查询用 `direction` 标注归属。每个启用的库都需要覆盖各方向。备选查询优先留在原方向。知网每轮选择一个 `source_index`，可多轮分别查 EI 和北大核心等分面。WoS 按核心合集索引与时间排序查找。下载目标按方向估计，避免用一个全题总数量压缩方向覆盖。
 
 ```json
 {
@@ -23,7 +25,7 @@
 }
 ```
 
-`fallback_for` 引用前面已定义的查询。在失败、候选数低于 `minimum_candidates` 或样本与请求排序矛盾时，执行该补查。保留已跑完的查询，可向现有计划附加新的检索轮或提高知网详情上限。检查报告中的网站命中、候选读取、可用量、排序证据和年份冲突。对候选基于题录与出版证据做筛选，写具体入选和排除原因。
+`fallback_for` 引用前面已定义的查询。在候选不足、查询失败或样本与请求排序矛盾时执行补查。保留已跑完的查询，可附加检索轮或提高知网详情上限。检查报告中的网站命中、候选读取、数量、来源筛选和年份冲突。
 
 ## 交付阶段
 
@@ -31,7 +33,7 @@
 
 - 书目字段 `title`、`authors`（数组）、`year`（整数）、`source`、`url`、`item_type`（`journalArticle`、`conferencePaper`、`thesis` 或 `preprint`）、`type_label`、`database_urls`（键为 `cnki` 或 `wos`）。
 - 核实后的 `doi`、`volume`、`issue`、`pages` 或 `article_number`，按需提供 `abstract` 和可直接下载的授权 `pdf_url`。
-- 证据字段 `method`、`validation`、`authority`、`frontier`、`reason`、`evidence_level`。没有可核实的数值时在 `validation` 交代实验结果及缺项。
+- 宽题每篇填写 `directions` 数组。可附 `publication_date`、`authority` 和简短 `reason`，用于记录正式发表时间、已查证的数据库来源与题录匹配理由。程序也会从本次报告里查找对应来源分面及日期。清单列出各方向入选数与已获全文数。
 
 默认创建或复用与主题同名的 Zotero 集合。可用 `collection_name` 指定集合，或置 `archive: false` 跳过归档。先写题录，再补已核实附件。缺少本地 Zotero 服务时仍生成其他交付物。完整交付保存在报告同级，包含文献清单、单篇与合并 RIS、`sources/` 和报告自身。
 
