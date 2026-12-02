@@ -1088,3 +1088,60 @@ class Round2RegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(str(deep / deep_name)), cnki_download._MAX_PATH_CHARS)
         (deep / deep_name).write_bytes(b"%PDF-1.4")
         self.assertTrue((deep / deep_name).is_file())
+
+    async def test_cnki_manual_verification_window_is_never_stolen(self):
+        """点选文字验证靠人工：冷却到期也不许收走窗口，人工完成后再自动续办。"""
+        import json as jsonlib
+        import time
+        from cnki import browser as cnki_browser, verification as gate
+
+        marker = self.folder / "paused"
+        page = Mock()
+        page.is_closed.return_value = False
+        page.close = AsyncMock()
+        ran = []
+
+        @gate.guard_operation
+        async def op():
+            ran.append(1)
+            return {"status": "ok"}
+
+        def pause_state(age):
+            return jsonlib.dumps({"paused_at": time.time() - age, "streak": 1,
+                                  "reason": "clickWord"}, ensure_ascii=False)
+
+        # 1) 冷却早已到期，但验证页仍在等待人工 → 不关闭窗口、不发起新请求
+        marker.write_text(pause_state(gate.PAUSE_COOLDOWN + 120), encoding="utf-8")
+        closer = AsyncMock()
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", page),
+              patch.object(gate, "_pending_listener", None),
+              patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "active", AsyncMock(return_value=True)),
+              patch.object(gate, "close_repeated_page", closer),
+              patch.object(cnki_browser, "schedule_idle_close", Mock())):
+            blocked = await op()
+        self.assertEqual(ran, [])
+        self.assertTrue(blocked["already_paused"])
+        self.assertTrue(blocked["verification_window_opened"])
+        self.assertNotIn("retry_after_seconds", blocked)
+        self.assertIn("等待人工完成", blocked["message"])
+        closer.assert_not_awaited()
+        page.close.assert_not_awaited()
+        self.assertTrue(marker.exists())
+
+        # 2) 人工点完、页面离开验证页 → 下一次调用自动续办并收起任务页
+        marker.write_text(pause_state(gate.PAUSE_COOLDOWN + 120), encoding="utf-8")
+        closer = AsyncMock()
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", page),
+              patch.object(gate, "_pending_listener", None),
+              patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "active", AsyncMock(return_value=False)),
+              patch.object(gate, "close_repeated_page", closer),
+              patch.object(cnki_browser, "schedule_idle_close", Mock())):
+            resumed = await op()
+        self.assertEqual(resumed["status"], "ok")
+        self.assertEqual(len(ran), 1)
+        closer.assert_awaited_once()
+        self.assertFalse(marker.exists())

@@ -242,12 +242,13 @@ def _pause_hold(result: dict, state: dict, *, live: bool, remaining: float,
             "请改用宿主直接注册的 cnki-local MCP 工具完成人工验证（无需手动恢复）。"
         )
     elif live:
-        message = "知网验证标签页仍在等待人工完成；完成后会自动继续，无需手动恢复。"
+        message = ("知网验证标签页正在等待人工完成（点选文字类验证需要你手动点）；"
+                   "通过并离开验证页后会自动继续，窗口不会被收走。")
     else:
         message = f"知网刚触发安全验证，约 {int(remaining)} 秒后自动重新探测，无需手动恢复。"
-    payload = verification_result(message, already_paused=True,
-                                  verification_window_opened=live)
-    payload["retry_after_seconds"] = int(max(0.0, remaining))
+    payload = verification_result(message, already_paused=True, verification_window_opened=live)
+    if remaining > 0:
+        payload["retry_after_seconds"] = int(max(0.0, remaining))
     payload["pause_reason"] = reason
     payload["can_auto_resume"] = auto
     result.update(payload)
@@ -270,19 +271,22 @@ def guard_operation(operation):
                 if cooldown is None:
                     # 兼容既有配置：CNKI_PAUSE_COOLDOWN=0 时必须由人工明确恢复。
                     return _pause_hold({}, state, live=live, remaining=0, auto=False)
-                if cooldown <= 0 or age >= cooldown:
+                if live:
+                    # 人工可能还在点选文字验证图里操作：绝不能因为冷却到期就把窗口收走。
+                    # 只有页面已经离开验证页（说明已通过）才按恢复处理并继续本次请求。
+                    if await active(_pending_page):
+                        remaining = 0.0 if age >= cooldown else cooldown - age
+                        return _pause_hold({}, state, live=True, remaining=remaining)
+                    print("知网验证页已完成，自动继续本次请求。", file=sys.stderr, flush=True)
+                    _clear_pause()
+                    _detach_listener(_pending_page)
+                    await close_repeated_page(_pending_page)
+                    _pending_page = None
+                    live = False
+                elif cooldown <= 0 or age >= cooldown:
                     _clear_pause()
                     print(f"知网暂停标记已过期（{age:.0f} 秒 ≥ {cooldown:.0f} 秒），自动重新探测。",
                           file=sys.stderr, flush=True)
-                    if live:
-                        # 陈旧验证页留着只会继续触发风控，重新探测前先收起来。
-                        _detach_listener(_pending_page)
-                        await close_repeated_page(_pending_page)
-                        _pending_page = None
-                        live = False
-                elif live:
-                    # 人工正在处理验证页；此时另开请求只会把风控抬得更高。
-                    return _pause_hold({}, state, live=True, remaining=cooldown - age)
                 elif age < PROBE_MIN_GAP:
                     return _pause_hold({}, state, live=False, remaining=PROBE_MIN_GAP - age)
                 else:
