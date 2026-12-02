@@ -16,10 +16,18 @@
 默认关闭：``CNKI_AUTO_CLICKWORD=1`` 才会尝试（``CNKI_CLICKWORD_ATTEMPTS`` 控制尝试次数，
 默认 1）。失败不会写暂停标记，也不会反复提交，交给 :mod:`cnki.verification` 的人工流程。
 
-⚠️ 现状（2026-12 实测，量测脚本 ``scripts/clickword_eval.py``）：对站点真实校验接口
-的正确率仅约 10%（12 张样本通过 1 张），卡点在字形识别——验证码字块随机字体、旋转
-±30°、部分被背景遮挡或半透明，系统字体模板匹配不足以稳定区分近形字。因此默认关闭；
-开启后置信度不足也只会放弃（不提交坐标、不制造失败次数）。
+⚠️ 现状（2026-12 实测，量测脚本 ``scripts/clickword_eval.py``）：
+
+- 纯模板匹配：12 张过 1 张（约 8%）；
+- 加 ddddocr 逐字识别（两模型 × 两种预处理多数投票）后：36 个目标字里 25 个能被
+  唯一识别（69%），但要求三个字全对时只有 3/12 张达标；站点真实校验 10 张里过 1 张，
+  其余 9 张因置信度不足直接放弃。
+- 卡点：验证码字块随机字体、旋转 ±30°、部分被背景遮挡或半透明，通用验证码 OCR
+  对这类「孤立单字」的召回仍不够。
+
+因此默认关闭；开启后也只在置信度足够时才点击，否则立即放弃，
+既不提交错误坐标、也不制造失败次数。要真正可用需要自建单字分类器（合成多字体样本
+训练）或接商用 OCR，不适合用现成组件硬凑。
 """
 
 import asyncio
@@ -34,7 +42,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 CANVAS = 128
 ANGLES = (-30, -22, -14, -7, 0, 7, 14, 22, 30)
-_MIN_SCORE = float(os.getenv("CNKI_CLICKWORD_MIN_SCORE", "0.45"))
+_MIN_SCORE = float(os.getenv("CNKI_CLICKWORD_MIN_SCORE", "0.55"))
 _FONT_CANDIDATES = (
     ("msyhbd", r"msyhbd.ttc"),
     ("dengb", r"Dengb.ttf"),
@@ -43,6 +51,8 @@ _FONT_CANDIDATES = (
 _PROMPT = re.compile(r"【([^】]{1,40})】")
 _CLICK_TIMEOUT = float(os.getenv("CNKI_CLICKWORD_TIMEOUT", "8"))
 _TEMPLATE_CACHE: dict[tuple[str, str, int, int, int], np.ndarray] = {}
+_OCR_ENGINES = None
+_OCR_FAILED = False
 _FONT_CACHE: dict[str, str] = {}
 
 
@@ -269,6 +279,70 @@ def _score(glyph: np.ndarray, word: str) -> float:
     return best
 
 
+
+
+def _ocr_engines():
+    """ddddocr 的两个模型（beta / 标准）；不可用时返回空列表。"""
+    global _OCR_ENGINES, _OCR_FAILED
+    if _OCR_ENGINES is not None or _OCR_FAILED:
+        return _OCR_ENGINES or []
+    try:
+        import ddddocr
+        _OCR_ENGINES = [ddddocr.DdddOcr(show_ad=False, beta=True),
+                        ddddocr.DdddOcr(show_ad=False, beta=False)]
+    except Exception as error:  # noqa: BLE001
+        _OCR_FAILED = True
+        print(f"点选文字 OCR 不可用（{error}），退回模板匹配", file=sys.stderr, flush=True)
+        _OCR_ENGINES = []
+    return _OCR_ENGINES
+
+
+def _ocr_payloads(mask: np.ndarray):
+    ys, xs = np.nonzero(mask)
+    if not len(ys):
+        return []
+    crop = mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    height, width = crop.shape
+    scale = max(2, int(round(64 / max(height, 1))))
+    big = Image.fromarray((crop * 255).astype(np.uint8)).resize(
+        (width * scale, height * scale), Image.LANCZOS)
+    payloads = []
+    for invert in (False, True):
+        canvas = Image.new("L", (big.width + 20, big.height + 20), 0 if invert else 255)
+        glyph = big.point(lambda v: 255 - v) if invert else big
+        canvas.paste(glyph, (10, 10))
+        buffer = io.BytesIO()
+        canvas.convert("RGB").save(buffer, format="PNG")
+        payloads.append(buffer.getvalue())
+    return payloads
+
+
+def _recognize(mask: np.ndarray) -> tuple[str, float]:
+    """多模型、多种预处理的多数投票；返回 (文本, 投票占比)。"""
+    engines = _ocr_engines()
+    if not engines:
+        return "", 0.0
+    votes: dict[str, int] = {}
+    confidences: dict[str, float] = {}
+    for engine in engines:
+        for payload in _ocr_payloads(mask):
+            try:
+                result = engine.classification(payload, probability=True)
+            except Exception:  # noqa: BLE001
+                continue
+            text = (result.get("text") if isinstance(result, dict) else str(result)) or ""
+            text = text.strip()
+            if not text:
+                continue
+            confidence = float((result or {}).get("confidence") or 0.0) if isinstance(result, dict) else 0.0
+            votes[text] = votes.get(text, 0) + 1
+            confidences[text] = max(confidences.get(text, 0.0), confidence)
+    if not votes:
+        return "", 0.0
+    best = max(votes, key=lambda t: (votes[t], confidences.get(t, 0.0)))
+    total = sum(votes.values())
+    return best, votes[best] / total if total else 0.0
+
 def _assign(words: list[str], comps: list[dict]) -> tuple[dict, float]:
     n = len(comps)
     best = ({}, -1.0)
@@ -299,7 +373,18 @@ def solve_image(image: Image.Image, words: list[str],
     comps = candidates(image)
     for comp in comps:
         comp["mask"] = _normalize(comp["glyph"])
-        comp["scores"] = {word: _score(comp["mask"], word) for word in words}
+        comp["ocr"], comp["vote"] = _recognize(comp["glyph"])
+        comp["scores"] = {}
+        for word in words:
+            text = comp["ocr"]
+            if text == word:
+                ocr_score = 1.0
+            elif text and (word in text or text in word):
+                ocr_score = 0.9
+            else:
+                ocr_score = 0.0
+            template_score = _score(comp["mask"], word)
+            comp["scores"][word] = max(ocr_score, template_score)
     chosen, total = _assign(words, comps)
     result = {"words": words, "candidates": [list(c["box"]) for c in comps],
               "chosen": {}, "total": round(total, 3)}
@@ -307,7 +392,8 @@ def solve_image(image: Image.Image, words: list[str],
         x0, y0, x1, y1 = comps[ci]["box"]
         result["chosen"][word] = {"box": [x0, y0, x1, y1],
                                   "center": [round((x0 + x1) / 2, 1), round((y0 + y1) / 2, 1)],
-                                  "score": round(comps[ci]["scores"][word], 3)}
+                                  "score": round(comps[ci]["scores"][word], 3),
+                                  "ocr": comps[ci]["ocr"]}
     weak = [w for w, info in result["chosen"].items() if info["score"] < _MIN_SCORE]
     result["complete"] = (len(chosen) == len(words)
                           and len(set(chosen.values())) == len(words)

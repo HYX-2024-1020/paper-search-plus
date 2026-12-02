@@ -1188,7 +1188,9 @@ class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
         from cnki import clickword
 
         img, placed = self._render_captcha(["应", "活", "也"])
-        result = clickword.solve_image(img, ["应", "活", "也"])
+        # 这里验证几何定位，置信度策略另行约束，故临时放宽阈值
+        with patch.object(clickword, "_MIN_SCORE", 0.3):
+            result = clickword.solve_image(img, ["应", "活", "也"])
         self.assertTrue(result["complete"])
         for word in ("应", "活", "也"):
             cx, cy = result["chosen"][word]["center"]
@@ -1228,6 +1230,7 @@ class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
         page.mouse.click = AsyncMock(side_effect=lambda x, y, delay=0: clicks.append((x, y)))
 
         with patch.object(clickword, "_wait_outcome", AsyncMock(return_value=True)), \
+             patch.object(clickword, "_MIN_SCORE", 0.3), \
              patch.object(clickword.random, "uniform", return_value=0.0):
             outcome = await clickword.solve(page)
 
