@@ -1,5 +1,6 @@
 """Publish reviewed bibliographic evidence and reconcile local files and Zotero."""
 
+import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
@@ -580,6 +582,24 @@ async def deliver(selection, report, directory, project, config_path, providers,
         queue = papers if archive_only else papers + reserves
         reserve_attempts = report.setdefault("reserve_attempts", {})
         processed = 0
+        # 知网一次抓取会连开详情页和下载，连续提交最容易把风控抬到点选文字验证。
+        # 交付阶段按库限速，宁可慢一点也不要整段失效。
+        pace = {
+            "cnki": float(os.environ.get("PSP_CNKI_DOWNLOAD_INTERVAL", "10")),
+            "wos": float(os.environ.get("PSP_WOS_DOWNLOAD_INTERVAL", "1")),
+        }
+        last_call = {}
+
+        async def pace_provider(paper):
+            provider = "cnki" if (paper.get("database_urls") or {}).get("cnki") else "wos"
+            gap = pace.get(provider, 0.0)
+            if gap <= 0:
+                return
+            waited = time.monotonic() - last_call.get(provider, 0.0)
+            if waited < gap:
+                await asyncio.sleep(gap - waited)
+            last_call[provider] = time.monotonic()
+
         for paper in queue:
             if record_id(paper) not in items:
                 gaps = delivery_summary(report)["direction_full_text_shortfall"]
@@ -596,6 +616,7 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     )
                     continue
                 # 先尝试拿到全文，成功后才转正；未补齐全文的备选只在报告里留尝试记录。
+                await pace_provider(paper)
                 outcome = await download(paper, source_dir, provider_call, paused)
                 reserve_attempts[record_id(paper)] = outcome
                 if outcome.get("status") != "verified":
@@ -644,6 +665,7 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     paused.add(previous.get("retry_provider", "cnki"))
                     continue
             print(f"[deliver {processed}/{total_active}] fetching: {paper['title'][:80]}", file=sys.stderr, flush=True)
+            await pace_provider(paper)
             outcome = await download(paper, source_dir, provider_call, paused)
             item["full_text"] = outcome
             detail_tag = _access_classification(outcome) or ""
