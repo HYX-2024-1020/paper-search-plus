@@ -26,8 +26,11 @@
   对这类「孤立单字」的召回仍不够。
 
 因此默认关闭；开启后也只在置信度足够时才点击，否则立即放弃，
-既不提交错误坐标、也不制造失败次数。要真正可用需要自建单字分类器（合成多字体样本
-训练）或接商用 OCR，不适合用现成组件硬凑。
+既不提交错误坐标、也不制造失败次数。
+
+后续如果要做，路线已整理成 issue（自建单字分类器：多字体合成样本 + 小 CNN + 置信度门限，
+再用 ``scripts/clickword_eval.py`` 拿站点真值做回归）。模块启用 OCR 需要额外安装
+``ddddocr``（不装则自动退回模板匹配）。
 """
 
 import asyncio
@@ -36,6 +39,7 @@ import io
 import os
 import random
 import re
+import sys
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
