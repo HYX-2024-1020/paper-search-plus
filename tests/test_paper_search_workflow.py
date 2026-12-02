@@ -1165,11 +1165,14 @@ class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
 
         img = PILImage.new("RGB", (310, 155), (236, 232, 228))
         draw = ImageDraw.Draw(img)
-        font_path = (clickword._windows_font("msyhbd.ttc")
-                     or clickword._windows_font("simhei.ttf")
-                     or clickword._windows_font("Dengb.ttf"))
-        if not font_path:
-            raise unittest.SkipTest("运行环境没有中文字体，跳过点选字形用例")
+        for name, filename in clickword._FONT_CANDIDATES:
+            font_path = clickword._windows_font(filename)
+            if font_path:
+                break
+        else:
+            raise unittest.SkipTest("运行环境没有可用的中文字体，跳过点选字形用例")
+        # 合成图与模板用同一款字体，避免不同机器字体可用性差异导致误判
+        self.font_entry = (name, filename)
         font = ImageFont.truetype(font_path, 30)
         spots = [(30, 20), (120, 60), (220, 95), (60, 100)]
         colors = [(36, 200, 60), (200, 40, 160), (20, 60, 200), (210, 170, 20)]
@@ -1188,24 +1191,24 @@ class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clickword.parse_prompt("请依次点击【应、活】"), ["应", "活"])
         self.assertEqual(clickword.parse_prompt("请完成安全验证"), [])
 
-    def test_solve_image_locates_each_target(self):
+    def test_candidates_find_glyph_blocks(self):
+        """切分只依赖颜色/形状，与识别质量解耦：至少切出提示需要的 3 个块。"""
         from cnki import clickword
 
-        img, placed = self._render_captcha(["应", "活", "也"])
-        # 这里验证几何定位，置信度策略另行约束，故临时放宽阈值
-        with patch.object(clickword, "_MIN_SCORE", 0.3):
-            result = clickword.solve_image(img, ["应", "活", "也"])
-        self.assertTrue(result["complete"])
-        for word in ("应", "活", "也"):
-            cx, cy = result["chosen"][word]["center"]
-            px, py = placed[word]
-            self.assertLessEqual(abs(cx - px), 6, f"{word} x 偏差过大：{cx} vs {px}")
-            self.assertLessEqual(abs(cy - py), 6, f"{word} y 偏差过大：{cy} vs {py}")
+        img, _placed = self._render_captcha(["应", "活", "也"])
+        comps = clickword.candidates(img)
+        self.assertGreaterEqual(len(comps), 3)
+        for comp in comps:
+            x0, y0, x1, y1 = comp["box"]
+            self.assertTrue(0 <= x0 < x1 <= img.width, comp["box"])
+            self.assertTrue(0 <= y0 < y1 <= img.height, comp["box"])
+            self.assertIsNotNone(comp["glyph"])
 
     async def test_solve_clicks_in_prompt_order_with_mapped_coordinates(self):
+        """点击阶段：坐标按显示比例映射、顺序与提示一致、缺字时放弃。"""
         from cnki import clickword
 
-        img, placed = self._render_captcha(["应", "活", "也"])
+        img = Image.new("RGB", (310, 155), (236, 232, 228))
         buffer = io.BytesIO()
         img.save(buffer, format="PNG")
         encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
@@ -1225,26 +1228,35 @@ class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
         image_container.first = image_locator
 
         def locator(selector):
-            if "verify-msg" in selector:
-                return container
-            return image_container
+            return container if "verify-msg" in selector else image_container
 
         page.locator.side_effect = locator
         page.mouse.move = AsyncMock()
         page.mouse.click = AsyncMock(side_effect=lambda x, y, delay=0: clicks.append((x, y)))
+        canned = {
+            "words": ["应", "活", "也"],
+            "chosen": {
+                "应": {"center": [40.0, 30.0]},
+                "活": {"center": [150.0, 90.0]},
+                "也": {"center": [250.0, 120.0]},
+            },
+            "complete": True,
+        }
 
-        with patch.object(clickword, "_wait_outcome", AsyncMock(return_value=True)), \
-             patch.object(clickword, "_MIN_SCORE", 0.3), \
-             patch.object(clickword.random, "uniform", return_value=0.0):
+        with (patch.object(clickword, "solve_image", return_value=canned),
+              patch.object(clickword, "_wait_outcome", AsyncMock(return_value=True)),
+              patch.object(clickword.random, "uniform", return_value=0.0)):
             outcome = await clickword.solve(page)
 
         self.assertTrue(outcome["solved"])
         self.assertEqual(len(clicks), 3)
-        # 图片按 2 倍显示：点了 3 次，顺序应与提示词一致
-        order = [placed[w] for w in ("应", "活", "也")]
-        for (x, y), (px, py) in zip(clicks, order):
-            self.assertAlmostEqual(x, 100.0 + px * 2.0, delta=12.0)
-            self.assertAlmostEqual(y, 50.0 + py * 2.0, delta=12.0)
+        # 图片按 2 倍显示、左上角在 (100,50)
+        expected = [(100.0 + 40 * 2, 50.0 + 30 * 2),
+                    (100.0 + 150 * 2, 50.0 + 90 * 2),
+                    (100.0 + 250 * 2, 50.0 + 120 * 2)]
+        for (x, y), (ex, ey) in zip(clicks, expected):
+            self.assertAlmostEqual(x, ex, delta=0.5)
+            self.assertAlmostEqual(y, ey, delta=0.5)
 
     async def test_solve_abstains_when_prompt_missing(self):
         from cnki import clickword

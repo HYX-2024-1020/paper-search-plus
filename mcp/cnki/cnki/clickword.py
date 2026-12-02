@@ -160,11 +160,16 @@ def _ring_contrast(arr, box, sub):
 
 
 def candidates(img: Image.Image) -> list[dict]:
-    """找出图里所有像"纯色平涂汉字"的字块。"""
+    """找出图里所有像"纯色平涂汉字"的字块。
+
+    先按颜色把**所有**连通块（含很小的偏旁点画）取出来，按颜色 + 距离合并成一个字，
+    再对合并后的整字做尺寸/填充率/对比度校验。否则「活、江、你」这类偏旁分离的字
+    会丢掉偏旁、只剩半边，模板匹配必然认错。
+    """
     arr = np.asarray(img.convert("RGB")).astype(np.int16)
     quant = (arr // 24) * 24 + 12
     colors, counts = np.unique(quant.reshape(-1, 3), axis=0, return_counts=True)
-    found = []
+    raw: list[dict] = []
     for color, count in zip(colors, counts):
         if count < 100:
             continue
@@ -173,29 +178,35 @@ def candidates(img: Image.Image) -> list[dict]:
         if sat < 0.35:
             continue
         mask = (np.abs(arr - color.reshape(1, 1, 3)).max(axis=2) <= 18)
-        for x0, y0, x1, y1, area in _label(mask):
-            bw, bh = x1 - x0, y1 - y0
-            if not (14 <= bh <= 46 and 8 <= bw <= 52 and area >= 100):
-                continue
-            sub = mask[y0:y1, x0:x1]
-            values = arr[y0:y1, x0:x1][sub]
-            if not len(values) or float(values.std(axis=0).mean()) > 2.5:
-                continue
-            fill = area / float(bw * bh)
-            if not 0.08 <= fill <= 0.82:
-                continue
-            ring = _ring_contrast(arr, (x0, y0, x1, y1), sub)
-            if len(ring) < 12:
-                continue
-            contrast = float(np.abs(np.median(ring, axis=0) - np.asarray(color)).max())
-            if contrast < 55:  # 半透明"幽灵字"与背景色差很小，不是可点击目标
-                continue
-            found.append({"box": (x0, y0, x1, y1), "area": area,
-                          "color": tuple(int(v) for v in color)})
-    merged = _merge(found)
-    for item in merged:
+        for x0, y0, x1, y1, area in _label(mask, min_area=18):
+            raw.append({"box": (x0, y0, x1, y1), "area": area,
+                        "color": tuple(int(v) for v in color)})
+    found = []
+    for item in _merge(raw):
+        x0, y0, x1, y1 = item["box"]
+        bw, bh = x1 - x0, y1 - y0
+        if not (14 <= bh <= 46 and 8 <= bw <= 52 and item["area"] >= 100):
+            continue
+        region = arr[y0:y1, x0:x1]
+        # 平涂判定只看"核心像素"：放宽容差会把抗锯齿边缘也算进来，方差失真。
+        core = (np.abs(region - np.asarray(item["color"])).max(axis=2) <= 18)
+        wide = (np.abs(region - np.asarray(item["color"])).max(axis=2) <= 34)
+        values = region[core]
+        if not len(values) or float(values.std(axis=0).mean()) > 2.5:
+            continue
+        fill = item["area"] / float(bw * bh)
+        if not 0.08 <= fill <= 0.82:
+            continue
+        ring = _ring_contrast(arr, (x0, y0, x1, y1), wide)
+        if len(ring) < 12:
+            continue
+        contrast = float(np.abs(np.median(ring, axis=0) - np.asarray(item["color"])).max())
+        if contrast < 55:  # 半透明"幽灵字"与背景色差很小，不是可点击目标
+            continue
+        found.append(item)
+    for item in found:
         item["glyph"] = _glyph_mask(arr, item)
-    return [item for item in merged if item["glyph"] is not None and item["glyph"].sum() > 60]
+    return [item for item in found if item["glyph"] is not None and item["glyph"].sum() > 60]
 
 
 def _merge(boxes):
