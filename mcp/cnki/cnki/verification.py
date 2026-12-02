@@ -14,6 +14,15 @@ from playwright.async_api import Error as BrowserError
 from .browser import PROFILE_DIR
 from .foreground import bring_to_front, current_desktop_name, is_interactive_desktop, minimize_window
 
+# 滑块验证依赖 numpy/Pillow 的本地扩展。放在模块导入期（服务启动时）一次加载完成，
+# 避免第一次检索时才在事件循环里加载 DLL——Windows 上那一步可能与解释器导入锁
+# 争用而长时间卡住。
+try:  # pragma: no cover - 依赖可用性由运行环境决定
+    from . import captcha as _captcha
+except Exception as _captcha_error:  # noqa: BLE001
+    _captcha = None
+    print(f"知网自动验证不可用（{_captcha_error}），将退回人工验证", file=sys.stderr, flush=True)
+
 DEFAULT_WAIT = 30
 MIN_REQUEST_INTERVAL = float(os.getenv("CNKI_MIN_REQUEST_INTERVAL", "2.5"))
 _THROTTLED_OPS = {"search_papers", "search_multi_sort", "details", "download_paper"}
@@ -373,6 +382,16 @@ async def pause_for_verification(page):
 async def pause_if_active(page):
     if not await active(page):
         return False
+    print(f"知网验证检测：命中验证页 {page.url.split('?')[0]}", file=sys.stderr, flush=True)
+    # 先尝试自动通过滑块拼图；不适用（人工点选、未开启）时才进入暂停流程。
+    captcha = _captcha
+    if captcha is not None:
+        try:
+            if await captcha.solve_if_challenged(page):
+                if not captcha.is_challenge_url(page.url):
+                    return False
+        except Exception as error:  # noqa: BLE001
+            print(f"知网自动验证异常：{error}", file=sys.stderr, flush=True)
     await pause_for_verification(page)
     return True
 

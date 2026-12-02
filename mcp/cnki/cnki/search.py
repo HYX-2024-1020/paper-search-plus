@@ -64,13 +64,62 @@ async def _wait_results_refresh(page, before, timeout: float = 2.0) -> None:
         await asyncio.sleep(0.15)
 
 
+async def _expand_source_group(page) -> bool:
+    """展开「来源类别」分面分组，触发站点异步加载该组选项。
+
+    切换到「学术期刊」等单库视图后，来源类别分组会被清空并折叠，
+    只有点开分组标题才会重新拉取选项。
+    """
+    toggle = page.locator('dl[groupid="LYBSM"] dt').first
+    if not await toggle.count():
+        toggle = page.locator("dl").filter(has_text="来源类别").locator("dt").first
+    if not await toggle.count():
+        return False
+    try:
+        empty = await page.evaluate("""() => {
+            const dl = document.querySelector('dl[groupid="LYBSM"]')
+                || [...document.querySelectorAll('dl')].find(d => (d.innerText || '').includes('来源类别'));
+            if (!dl) return false;
+            const box = dl.querySelector('.resultlist');
+            return !box || box.querySelectorAll('input').length === 0;
+        }""")
+    except Exception:
+        return False
+    if not empty:
+        return True
+    try:
+        await toggle.click(timeout=4000)
+    except Exception:
+        return False
+    await asyncio.sleep(1.0)
+    return True
+
+
 async def _apply_source_category(page, category):
     aliases = SOURCE_CATEGORIES[category]
-    checkbox = page.locator(", ".join(f'input[type=checkbox][title="{label}"]' for label in aliases))
+
+    def checkbox_locator():
+        return page.locator(", ".join(f'input[type=checkbox][title="{label}"]' for label in aliases))
+
+    # 侧栏分面是异步渲染的：结果表先出现时来源类别可能还没加载完，等一下再判定不可用。
+    checkbox = checkbox_locator()
+    expanded = False
+    for attempt in range(40):
+        if await checkbox.count() == 1:
+            break
+        if await _detect_captcha(page):
+            return {"status": "verification_required", "label": category}
+        if not expanded and attempt in (4, 10, 18):
+            expanded = await _expand_source_group(page)
+        await asyncio.sleep(0.25)
     if await checkbox.count() != 1:
         # Some views expose the option through its associated label.
         label = re.compile(r"^(?:" + "|".join(map(re.escape, aliases)) + r")(?:\s*\([\d,]+\))?$")
         checkbox = page.get_by_role("checkbox", name=label)
+        for _ in range(12):
+            if await checkbox.count() == 1:
+                break
+            await asyncio.sleep(0.25)
     if await checkbox.count() != 1:
         return {"status": "source_filter_unavailable", "label": category}
     if await checkbox.is_checked():
@@ -84,10 +133,12 @@ async def _apply_source_category(page, category):
     for _ in range(24):
         if await _detect_captcha(page):
             break
-        if await checkbox.count() == 1 and await checkbox.is_checked():
-            after = await _result_signature(page)
-            if after != before and (after[1] or after[0] == 0):
-                return {"status": "confirmed", "label": category, "basis": "site_checkbox_and_results_refresh"}
+        after = await _result_signature(page)
+        # 站点应用分组后会重建侧栏，原 checkbox 节点可能被替换掉；
+        # 因此以「结果总数或首屏条目发生变化」作为唯一可信证据。
+        if after != before and (after[1] or after[0] == 0):
+            return {"status": "confirmed", "label": category,
+                    "basis": "site_checkbox_and_results_refresh"}
         await asyncio.sleep(0.25)
     return {"status": "source_filter_unconfirmed", "label": category}
 
@@ -322,8 +373,9 @@ async def _try_navigate_search(page, query: str, year_start: int, year_end: int,
             status = await (_professional_search(page, query) if search_mode == "professional"
                             else _fill_and_search(page, query))
             if status == "verification_required":
-                await pause_for_verification(page)
-                return status
+                if await pause_if_active(page):
+                    return status
+                status = "ok"
             if await pause_if_active(page):
                 return "verification_required"
             if status != "ok":
@@ -588,7 +640,7 @@ async def search_papers(
         source_filter = None
         if source_index:
             source_filter = await _apply_source_category(page, source_index)
-            if await pause_if_active(page):
+            if source_filter["status"] == "verification_required" or await pause_if_active(page):
                 status = "verification_required"
                 return {**verification_result(), "query": query, "search_mode": search_mode}
             if source_filter["status"] != "confirmed":
@@ -696,9 +748,10 @@ async def search_papers(
         }
     except BrowserError:
         if not page.is_closed() and await _detect_captcha(page):
-            await pause_for_verification(page)
-            status = "verification_required"
-            return {**verification_result(), "query": query, "search_mode": search_mode}
+            if await pause_if_active(page):
+                status = "verification_required"
+                return {**verification_result(), "query": query, "search_mode": search_mode}
+            status = None
         raise
     finally:
         try:
@@ -847,9 +900,10 @@ async def search_multi_sort(
         }
     except BrowserError:
         if not page.is_closed() and await _detect_captcha(page):
-            await pause_for_verification(page)
-            status = "verification_required"
-            return verification_result()
+            if await pause_if_active(page):
+                status = "verification_required"
+                return verification_result()
+            status = None
         raise
     finally:
         if status == "verification_required":

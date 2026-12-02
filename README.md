@@ -46,7 +46,7 @@ Linux 可能需要按 Playwright 的提示安装系统依赖。MCP 运行时使�
 
 ## 登录与存储
 
-- 知网通过 `cnki_open_login_page` 打开浏览器，由使用者完成机构登录或人工验证。可在 `mcp/cnki/.env`（参考 [模板](mcp/cnki/.env.example)）覆盖持久化浏览器目录、Cookie 文件和下载暂存位置。
+- 知网通过 `cnki_open_login_page` 打开浏览器，由使用者完成机构登录或人工验证。可在 `mcp/cnki/.env`（参考 [模板](mcp/cnki/.env.example)）覆盖持久化浏览器目录、Cookie 文件和下载暂存位置。知网入口的滑块拼图默认自动通过（`CNKI_AUTO_CAPTCHA=1`），通过后通行 Cookie 保存在 `PROFILE_DIR`，后续检索不再触发验证；只有点选文字等自动验证不适用的形态才转人工。
 - WoS 默认打开核心合集，使用专用 Chromium 配置。遇到登录跳转时，在弹出的浏览器中用已有权限完成登录。可在 `wos-local` 的 MCP 环境中设置 `WOS_LOGIN_URL`（机构提供的 WoS 登录入口）、`WOS_BROWSER_CHANNEL`（例如 `msedge` 或 `chrome`）和 `WOS_PROFILE_DIR`（浏览器配置目录）。未指定目录时，使用本机应用数据目录或 XDG 状态目录下的 `paper-search-plus/wos-profile`。
 - 完整任务默认将已获授权、经过核验的全文保存在工作区对应的 `sources`，在 Zotero 的「我的文库」中归档，并在 `sources` 同级保存检索记录。浏览器登录状态由各自的本地配置目录保存。
 

@@ -157,11 +157,12 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
                 except Exception:
                     continue
                 if challenge:
-                    await pause_for_verification(tab)
-                    pending_tab = tab
-                    return {"success": False, "captcha": True, "verification_required": True,
-                            "status": "verification_required", "_verification_tab": tab,
-                            "file_path": "", "message": "知网访问已暂停，明确恢复后可重试此篇。"}
+                    if await pause_if_active(tab):
+                        pending_tab = tab
+                        return {"success": False, "captcha": True, "verification_required": True,
+                                "status": "verification_required", "_verification_tab": tab,
+                                "file_path": "", "message": "知网访问已暂停，明确恢复后可重试此篇。"}
+                    continue
             remaining = deadline - loop.time()
             if remaining <= 0 and not completed.done():
                 raise TimeoutError("未收到浏览器下载事件")
@@ -199,8 +200,10 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
     except Exception:
         pass
     if is_captcha:
-        await pause_for_verification(page)
-        return verification_result()
+        if await pause_if_active(page):
+            return verification_result()
+        return {"success": False, "captcha": False, "file_path": "", "file_name": "",
+                "format": fmt, "message": f"知网验证已自动通过，但下载未完成: {err}"}
     return {
         "success": False, "captcha": is_captcha,
         "file_path": "", "file_name": "", "format": fmt,
@@ -270,9 +273,9 @@ async def download_paper(
 
     except Exception as e:
         if not page.is_closed() and await _detect_captcha(page):
-            await pause_for_verification(page)
-            _pending_downloads[detail_url] = page
-            return verification_result()
+            if await pause_if_active(page):
+                _pending_downloads[detail_url] = page
+                return verification_result()
         return {
             "success": False, "captcha": False,
             "file_path": "", "file_name": "", "format": "",
