@@ -46,6 +46,7 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
     query_states = state.setdefault("queries", {})
     details = state.setdefault("details", {})
     state.pop("error", None)
+    state.pop("environment", None)
     if name == "cnki":
         desktop = hidden_desktop_blocker()
         if desktop:

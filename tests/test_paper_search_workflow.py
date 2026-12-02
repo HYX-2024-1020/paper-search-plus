@@ -9,7 +9,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import pymupdf
+from PIL import Image
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/paper-search-plus/scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -1322,3 +1324,60 @@ class BlockPuzzleSwapTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(captcha, "enabled", return_value=True):
             self.assertFalse(await captcha.switch_to_block_puzzle(page))
         page.goto.assert_not_awaited()
+
+
+class ChainReviewTests(unittest.IsolatedAsyncioTestCase):
+    """全链路复查补充：API 版拼图定位、换判前置条件、常驻服务回退。"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+
+    async def test_switch_requires_ident_or_captcha_id(self):
+        from cnki import captcha
+
+        page = Mock()
+        page.url = "https://kns.cnki.net/verify/home?captchaType=clickWord"
+        page.goto = AsyncMock()
+        with patch.object(captcha, "enabled", return_value=True):
+            self.assertFalse(await captcha.switch_to_block_puzzle(page))
+        page.goto.assert_not_awaited()
+
+    async def test_resident_endpoint_falls_back_to_stdio(self):
+        import provider
+
+        calls = []
+
+        @asynccontextmanager
+        async def broken_http(*args, **kwargs):
+            calls.append("http")
+            raise OSError("connection refused")
+            yield  # pragma: no cover
+
+        @asynccontextmanager
+        async def fake_stdio(*args, **kwargs):
+            calls.append("stdio")
+            yield [object(), object()]
+
+        class FakeSession:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def initialize(self):
+                return None
+
+        with (patch.object(provider, "resident_endpoint", return_value={"url": "http://127.0.0.1:9/mcp"}),
+              patch("mcp.client.streamable_http.streamablehttp_client", broken_http),
+              patch("mcp.client.stdio.stdio_client", fake_stdio),
+              patch("mcp.ClientSession", FakeSession),
+              patch.object(provider, "server_config", return_value=({"command": "python", "args": []}, Path(".")))):
+            async with provider.connect("cnki-local", None, None) as client:
+                self.assertIsInstance(client, FakeSession)
+        self.assertEqual(calls, ["http", "stdio"])

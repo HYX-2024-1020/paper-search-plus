@@ -131,11 +131,20 @@ async def connect(server, project, config_path=None):
         from mcp.client.streamable_http import streamablehttp_client
         print(f"[{server}] 附着常驻服务 {endpoint['url']}（{endpoint.get('source')}）",
               file=sys.stderr, flush=True)
-        async with streamablehttp_client(endpoint["url"], headers=endpoint.get("headers")) as (read, write, _):
-            async with ClientSession(read, write, read_timeout_seconds=timeout) as client:
-                await client.initialize()
-                yield client
-        return
+        entered = False
+        try:
+            async with streamablehttp_client(endpoint["url"], headers=endpoint.get("headers")) as (read, write, _):
+                async with ClientSession(read, write, read_timeout_seconds=timeout) as client:
+                    await client.initialize()
+                    entered = True
+                    yield client
+            return
+        except Exception as error:  # noqa: BLE001
+            if entered:
+                raise
+            # 常驻服务已退出但登记文件还在：回退到 stdio，别让整条链路卡死。
+            print(f"[{server}] 常驻服务不可用（{type(error).__name__}: {error}），回退到 stdio 启动",
+                  file=sys.stderr, flush=True)
 
     from mcp.client.stdio import stdio_client
 

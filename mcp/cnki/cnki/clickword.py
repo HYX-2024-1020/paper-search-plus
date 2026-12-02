@@ -340,8 +340,12 @@ async def solve(page, debug_dir: str | None = None) -> dict:
     except Exception:  # noqa: BLE001
         text = ""
     words = parse_prompt(text)
-    if len(words) < 2:
+    if not words:
         return {"solved": False, "reason": "prompt_unparsed", "prompt": text}
+    if len(words) != 3:
+        # 组件的 checkNum 固定为 3，点多/点少都不会触发提交，别浪费尝试次数。
+        return {"solved": False, "reason": "unsupported_word_count", "prompt": text,
+                "words": words}
     image = page.locator(".verify-img-panel img").first
     src = await image.get_attribute("src") or ""
     if "base64," not in src:

@@ -89,56 +89,11 @@ def _decode_data_url(src: str) -> Image.Image | None:
         return None
 
 
-def find_gap_offset(background: Image.Image, piece: Image.Image) -> dict:
-    """在背景图里定位拼图缺口，返回 {x, y, cost, margin, width, height}。
-
-    拼图块可能来自背景的任意纵向位置，只在 y=0 处横向滑动会错位，
-    因此这里在 (x, y) 二维上做带掩膜的 SSD，用 FFT 计算互相关以保持速度。
-    """
-    bg = np.asarray(background.convert("L")).astype(np.float32)
-    piece_rgba = piece.convert("RGBA")
-    arr = np.asarray(piece_rgba)
-    mask = arr[..., 3] > _ALPHA_THRESHOLD
-    if not mask.any():
-        raise ValueError("拼图块没有不透明像素")
-    ys, xs = np.nonzero(mask)
-    piece_rgba = piece_rgba.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
-    pa_rgba = np.asarray(piece_rgba)
-    patch = np.asarray(piece_rgba.convert("L")).astype(np.float32)
-    mask = pa_rgba[..., 3] > _ALPHA_THRESHOLD
-    ph, pw = patch.shape
-    height, width = bg.shape
-    if ph > height or pw > width:
-        raise ValueError("拼图块大于背景图")
-    mask_f = mask.astype(np.float32)
-    ink = float(mask_f.sum())
-    if ink <= 0:
-        raise ValueError("拼图块没有不透明像素")
-
-    fh, fw = height + ph, width + pw
-    spectrum = np.conj(np.fft.rfft2(patch * mask_f, (fh, fw)))
-    corr = np.fft.irfft2(np.fft.rfft2(bg, (fh, fw)) * spectrum, (fh, fw))[ph - 1:height, pw - 1:width]
-    ones = np.ones((ph, pw), dtype=np.float32)
-    ones_spectrum = np.conj(np.fft.rfft2(ones, (fh, fw)))
-    win = np.fft.irfft2(np.fft.rfft2(mask_f, (fh, fw)) * ones_spectrum, (fh, fw))[ph - 1:height, pw - 1:width]
-    sum_bg = np.fft.irfft2(np.fft.rfft2(bg, (fh, fw)) * ones_spectrum, (fh, fw))[ph - 1:height, pw - 1:width]
-    sum_bg2 = np.fft.irfft2(np.fft.rfft2(bg ** 2, (fh, fw)) * ones_spectrum, (fh, fw))[ph - 1:height, pw - 1:width]
-    pc2 = float((patch[mask] ** 2).sum())
-    ssd = sum_bg2 - 2.0 * corr + pc2
-    ssd = np.abs(ssd) / max(1.0, ink)
-    idx = int(np.argmin(ssd))
-    y, x = np.unravel_index(idx, ssd.shape)
-    flat = ssd.ravel()
-    second = np.partition(flat, 1)[1] if flat.size > 1 else float(ssd[y, x])
-    return {"x": int(x), "y": int(y), "cost": float(ssd[y, x]),
-            "margin": float(second - ssd[y, x]), "width": int(pw), "height": int(ph)}
-
-
 def _match_scores(background: Image.Image, piece: Image.Image) -> list[tuple[float, int]]:
     """返回按代价升序排列的 (代价, 横坐标) 列表。
 
     浏览器里 ``.verify-sub-block img`` 显示的就是缺口位置的拼图块（纵向已对齐），
-    所以这里只在 y=0 处横向滑动；接口返回的整幅拼图请用 :func:`find_gap_offset`。
+    所以这里只在 y=0 处横向滑动即可。
     """
     bg = np.asarray(background.convert("RGB")).astype(np.float32)
     pa = np.asarray(piece.convert("RGBA")).astype(np.float32)
@@ -176,22 +131,36 @@ def swap_challenge_type(url: str, captcha_type: str = "blockPuzzle") -> str:
 
 
 async def switch_to_block_puzzle(page) -> bool:
-    """点选/输入类验证页 → 以 blockPuzzle 重新打开，等滑块控件出现。"""
+    """点选/输入类验证页 → 以 blockPuzzle 重新打开，等滑块控件出现。
+
+    服务端偶尔会把验证页再次重定向回点选，因此最多重开两次；仍没有滑块就放弃，
+    交给人工流程（此时页面通常已变成滑块，人工也更省事）。
+    """
     if not enabled():
         return False
-    target = swap_challenge_type(getattr(page, "url", ""))
-    if target == getattr(page, "url", ""):
+    current = getattr(page, "url", "") or ""
+    if "ident=" not in current and "captchaId=" not in current:
+        # 没有 ident/captchaId 的验证页无法换判（接口会回「未注册服务」）。
         return False
-    try:
-        await page.goto(target, wait_until="domcontentloaded", timeout=20000)
-    except BrowserError:
+    target = swap_challenge_type(current)
+    if target == current:
         return False
-    for _ in range(20):
-        if await _visible(page, _PUZZLE_SELECTOR):
-            return True
-        if not is_challenge_url(page.url):
+    for attempt in range(2):
+        try:
+            await page.goto(target, wait_until="domcontentloaded", timeout=20000)
+        except BrowserError:
             return False
-        await asyncio.sleep(0.25)
+        for _ in range(20):
+            if await _visible(page, _PUZZLE_SELECTOR):
+                return True
+            if not is_challenge_url(page.url):
+                return False
+            await asyncio.sleep(0.25)
+        print(f"知网换判滑块：第 {attempt + 1} 次未出现滑块（{(page.url or '')[:80]}）",
+              file=sys.stderr, flush=True)
+        target = swap_challenge_type(getattr(page, "url", ""))
+        if target == getattr(page, "url", ""):
+            return False
     return False
 
 
