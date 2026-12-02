@@ -1,5 +1,7 @@
 """Regression checks for evidence, reserve selection and checkpoint recovery."""
+import base64
 import copy
+import io
 import sys
 import tempfile
 import unittest
@@ -1145,3 +1147,132 @@ class Round2RegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ran), 1)
         closer.assert_awaited_once()
         self.assertFalse(marker.exists())
+
+
+class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
+    """点选文字（clickWord）自动尝试：提示解析、定位、点击顺序与降级。"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+
+    def _render_captcha(self, words, decoy="中"):
+        from PIL import Image as PILImage, ImageDraw, ImageFont
+        from cnki import clickword
+
+        img = PILImage.new("RGB", (310, 155), (236, 232, 228))
+        draw = ImageDraw.Draw(img)
+        font_path = clickword._windows_font("msyhbd.ttc") or clickword._windows_font("simhei.ttf")
+        font = ImageFont.truetype(font_path, 30)
+        spots = [(30, 20), (120, 60), (220, 95), (60, 100)]
+        colors = [(36, 200, 60), (200, 40, 160), (20, 60, 200), (210, 170, 20)]
+        placed = {}
+        for index, text in enumerate(list(words) + [decoy]):
+            x, y = spots[index]
+            draw.text((x, y), text, fill=colors[index], font=font)
+            left, top, right, bottom = draw.textbbox((x, y), text, font=font)
+            placed[text] = ((left + right) / 2.0, (top + bottom) / 2.0)
+        return img, placed
+
+    def test_parse_prompt_extracts_ordered_words(self):
+        from cnki import clickword
+
+        self.assertEqual(clickword.parse_prompt("请依次点击【应,活,也 】"), ["应", "活", "也"])
+        self.assertEqual(clickword.parse_prompt("请依次点击【应、活】"), ["应", "活"])
+        self.assertEqual(clickword.parse_prompt("请完成安全验证"), [])
+
+    def test_solve_image_locates_each_target(self):
+        from cnki import clickword
+
+        img, placed = self._render_captcha(["应", "活", "也"])
+        result = clickword.solve_image(img, ["应", "活", "也"])
+        self.assertTrue(result["complete"])
+        for word in ("应", "活", "也"):
+            cx, cy = result["chosen"][word]["center"]
+            px, py = placed[word]
+            self.assertLessEqual(abs(cx - px), 6, f"{word} x 偏差过大：{cx} vs {px}")
+            self.assertLessEqual(abs(cy - py), 6, f"{word} y 偏差过大：{cy} vs {py}")
+
+    async def test_solve_clicks_in_prompt_order_with_mapped_coordinates(self):
+        from cnki import clickword
+
+        img, placed = self._render_captcha(["应", "活", "也"])
+        buffer = io.BytesIO()
+        img.save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        clicks = []
+
+        page = Mock()
+        page.url = "https://kns.cnki.net/verify/home?captchaType=clickWord"
+        prompt_locator = Mock()
+        prompt_locator.inner_text = AsyncMock(return_value="请依次点击【应,活,也 】")
+        image_locator = Mock()
+        image_locator.get_attribute = AsyncMock(return_value=f"data:image/png;base64,{encoded}")
+        image_locator.bounding_box = AsyncMock(return_value={"x": 100.0, "y": 50.0,
+                                                             "width": 620.0, "height": 310.0})
+        container = Mock()
+        container.first = prompt_locator
+        image_container = Mock()
+        image_container.first = image_locator
+
+        def locator(selector):
+            if "verify-msg" in selector:
+                return container
+            return image_container
+
+        page.locator.side_effect = locator
+        page.mouse.move = AsyncMock()
+        page.mouse.click = AsyncMock(side_effect=lambda x, y, delay=0: clicks.append((x, y)))
+
+        with patch.object(clickword, "_wait_outcome", AsyncMock(return_value=True)), \
+             patch.object(clickword.random, "uniform", return_value=0.0):
+            outcome = await clickword.solve(page)
+
+        self.assertTrue(outcome["solved"])
+        self.assertEqual(len(clicks), 3)
+        # 图片按 2 倍显示：点了 3 次，顺序应与提示词一致
+        order = [placed[w] for w in ("应", "活", "也")]
+        for (x, y), (px, py) in zip(clicks, order):
+            self.assertAlmostEqual(x, 100.0 + px * 2.0, delta=12.0)
+            self.assertAlmostEqual(y, 50.0 + py * 2.0, delta=12.0)
+
+    async def test_solve_abstains_when_prompt_missing(self):
+        from cnki import clickword
+
+        page = Mock()
+        page.url = "https://kns.cnki.net/verify/home"
+        prompt_locator = Mock()
+        prompt_locator.inner_text = AsyncMock(return_value="请完成安全验证")
+        container = Mock()
+        container.first = prompt_locator
+        page.locator.return_value = container
+        page.mouse.click = AsyncMock()
+        outcome = await clickword.solve(page)
+        self.assertFalse(outcome["solved"])
+        self.assertEqual(outcome["reason"], "prompt_unparsed")
+        page.mouse.click.assert_not_awaited()
+
+    async def test_is_click_word_detects_component(self):
+        from cnki import clickword
+
+        page = Mock()
+        page.url = "https://kns.cnki.net/verify/home?captchaType=clickWord"
+        self.assertTrue(await clickword.is_click_word(page))
+
+        page2 = Mock()
+        page2.url = "https://kns.cnki.net/verify/home"
+        counts = {"app-full-record-links": 0}
+
+        def locator(selector):
+            node = Mock()
+            node.count = AsyncMock(return_value=0 if "verify-move-block" in selector else 1)
+            if "verify-msg" in selector:
+                inner = Mock()
+                inner.inner_text = AsyncMock(return_value="请依次点击【甲,乙】")
+                node.first = inner
+            return node
+
+        page2.locator.side_effect = locator
+        self.assertTrue(await clickword.is_click_word(page2))
+        self.assertFalse(clickword.enabled())

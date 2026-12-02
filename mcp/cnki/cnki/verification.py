@@ -529,6 +529,25 @@ async def pause_if_active(page):
                     return False
         except Exception as error:  # noqa: BLE001
             print(f"知网自动验证异常：{error}", file=sys.stderr, flush=True)
+    # 点选文字（clickWord）默认关闭；开启后先自动试 1 次，失败立刻交回人工流程。
+    try:
+        from . import clickword
+        if clickword.enabled() and await clickword.is_click_word(page):
+            for attempt in range(clickword.attempts()):
+                outcome = await clickword.solve(page)
+                if outcome.get("solved"):
+                    print("知网点选文字验证：已自动通过", file=sys.stderr, flush=True)
+                    _verification_trace.append(_trace_entry("clickword_solved", page.url))
+                    return False
+                reason = outcome.get("reason")
+                print(f"知网点选文字验证：第 {attempt + 1} 次未通过（{reason}）",
+                      file=sys.stderr, flush=True)
+                if reason in {"prompt_unparsed", "image_missing", "image_undecodable",
+                              "image_not_visible", "incomplete"}:
+                    break
+                await asyncio.sleep(1.2)
+    except Exception as error:  # noqa: BLE001
+        print(f"知网点选文字验证异常：{error}", file=sys.stderr, flush=True)
     await pause_for_verification(page)
     return True
 
