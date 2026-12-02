@@ -10,8 +10,10 @@ browser.py — 浏览器会话管理
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 
 from playwright.async_api import (
     async_playwright,
@@ -245,23 +247,53 @@ _LOGGED_OUT_TEXTS = ["机构登录"]
 # CARSI / FSSO 校外访问登录后会写入 `_shibsession_*`（Shibboleth 会话）等；
 # 只靠首页有没有「机构登录」入口判定，会把这类登录**误判为未登录**。
 _CARSI_COOKIE_PREFIX = "_shibsession_"
-_SESSION_COOKIE_NAMES = ("Ecp_session", "SID_fsso", "TDC_itoken")
+_SESSION_COOKIE_NAMES = ("Ecp_session", "SID_fsso", "TDC_itoken", "Ecp_LoginStuts", "LID", "c_m_LinID")
 _ORG_COOKIE_NAME = "last_org"          # 值为机构名，如「河南工业大学」
 
+
+def _org_from_login_status_cookie(raw_value: str) -> str:
+    """Extract institution display name from CNKI's URL-encoded Ecp_LoginStuts JSON cookie."""
+    if not raw_value:
+        return ""
+    try:
+        data = json.loads(unquote(raw_value))
+    except Exception:
+        return ""
+    if isinstance(data, dict):
+        for key in ("ShowName", "UserName", "BShowName"):
+            val = str(data.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
 async def _cookie_login_signals(ctx) -> dict:
-    """从 Cookie 里提取机构登录信号（不访问页面，快）。"""
+    """从 Cookie 里提取机构登录信号（支持 CARSI 与校园网 IP 自动登录，忽略已过期条目）。"""
     try:
         cookies = await ctx.cookies()
     except Exception:
         return {"hit": False, "names": [], "org": ""}
-    names = [c.get("name", "") for c in cookies]
+    now = time.time()
+    active_cookies = []
+    for c in cookies:
+        exp = c.get("expires")
+        if isinstance(exp, (int, float)) and exp > 0 and exp < now:
+            continue
+        active_cookies.append(c)
+    names = [c.get("name", "") for c in active_cookies]
     carsi = [n for n in names if n.startswith(_CARSI_COOKIE_PREFIX)]
     markers = [n for n in _SESSION_COOKIE_NAMES if n in names]
     org = ""
-    for c in cookies:
+    for c in active_cookies:
         if c.get("name") == _ORG_COOKIE_NAME and c.get("value"):
-            org = c["value"]
+            org = unquote(str(c["value"])).strip()
             break
+    if not org:
+        for c in active_cookies:
+            if c.get("name") == "Ecp_LoginStuts" and c.get("value"):
+                org = _org_from_login_status_cookie(str(c["value"]))
+                if org:
+                    break
     return {"hit": bool(carsi or markers), "names": carsi + markers, "org": org}
 
 
@@ -294,7 +326,8 @@ async def check_login_status() -> dict:
     try:
         goto_err = ""
         try:
-            await page.goto("https://kns.cnki.net/kns8s/defaultresult/index",
+            # 使用正常检索首页而非无参数结果页 defaultresult/index，避免诱发知网误判风控 302 跳转
+            await page.goto("https://kns.cnki.net/kns8s/",
                             wait_until="domcontentloaded", timeout=25_000)
         except Exception as e:  # noqa: BLE001
             goto_err = f"{type(e).__name__}: {e}"

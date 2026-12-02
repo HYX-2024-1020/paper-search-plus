@@ -2,22 +2,30 @@
 import asyncio
 from functools import wraps
 import inspect
+import os
 from pathlib import Path
+import random
 import re
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import Error as BrowserError
 
 from .browser import PROFILE_DIR
-from .foreground import bring_to_front, minimize_window
+from .foreground import bring_to_front, current_desktop_name, is_interactive_desktop, minimize_window
 
 DEFAULT_WAIT = 30
+MIN_REQUEST_INTERVAL = float(os.getenv("CNKI_MIN_REQUEST_INTERVAL", "2.5"))
+_THROTTLED_OPS = {"search_papers", "search_multi_sort", "details", "download_paper"}
 _operation_lock = asyncio.Lock()
 _pending_page = None
 _pending_listener = None
 _last_navigation = 0.0
+_last_request_at = 0.0
 _repeat_task = None
+_repeated_redirect = False
+_verification_trace: list[dict] = []
+_trace_started_at = 0.0
 _silent_after_resume = False
 _pause_file = Path(PROFILE_DIR) / ".paper-search-plus-verification-paused"
 _SELECTOR = ", ".join(f"{s}:visible" for s in (
@@ -92,7 +100,7 @@ async def _wait_for_manual_verification(wait_seconds: int) -> tuple[bool, int, s
         await asyncio.sleep(1)
         waited = second
         if _pending_page is None or _pending_page.is_closed():
-            return False, waited, "verification_page_closed"
+            return False, waited, ("verification_repeated" if _repeated_redirect else "verification_page_closed")
         if await active(_pending_page):
             continue
         if asyncio.get_running_loop().time() - _last_navigation < 4:
@@ -106,10 +114,42 @@ async def _wait_for_manual_verification(wait_seconds: int) -> tuple[bool, int, s
     return False, waited, "verification_required"
 
 
+def _trace_entry(event: str, url: str) -> dict:
+    raw = url if isinstance(url, str) else ""
+    parsed = urlsplit(raw)
+    qs = parse_qs(parsed.query)
+    entry = {
+        "t": round(max(0.0, asyncio.get_running_loop().time() - _trace_started_at), 2),
+        "event": event,
+        "host": parsed.hostname or "",
+        "path": parsed.path or "",
+        "is_verify": verification_url(raw),
+    }
+    if ident := (qs.get("ident") or [None])[0]:
+        entry["ident"] = ident
+    if ctype := (qs.get("captchaType") or [None])[0]:
+        entry["captcha_type"] = ctype
+    if "captchaId" in qs:
+        entry["has_captcha_id"] = True
+    return entry
+
+
+async def _apply_polite_interval(op_name: str) -> None:
+    """Keep consecutive CNKI search/detail/download requests politely spaced to avoid burst triggers."""
+    global _last_request_at
+    if op_name not in _THROTTLED_OPS or MIN_REQUEST_INTERVAL <= 0 or _last_request_at <= 0:
+        return
+    now = asyncio.get_running_loop().time()
+    target_gap = MIN_REQUEST_INTERVAL + random.uniform(0.0, min(1.0, MIN_REQUEST_INTERVAL * 0.4))
+    remaining = target_gap - (now - _last_request_at)
+    if remaining > 0:
+        await asyncio.sleep(remaining)
+
+
 def guard_operation(operation):
     @wraps(operation)
     async def guarded(*args, **kwargs):
-        global _silent_after_resume
+        global _silent_after_resume, _last_request_at, _pending_page
         from .browser import ProfileInUseError, cancel_idle_close, schedule_idle_close
 
         cancel_idle_close()
@@ -120,6 +160,7 @@ def guard_operation(operation):
                     already_paused=True,
                     verification_window_opened=False,
                 )
+            await _apply_polite_interval(getattr(operation, "__name__", ""))
             try:
                 result = await operation(*args, **kwargs)
             except ProfileInUseError as error:
@@ -132,13 +173,30 @@ def guard_operation(operation):
                     "logged_in": False,
                     "message": str(error),
                 }
+            finally:
+                if getattr(operation, "__name__", "") in _THROTTLED_OPS:
+                    _last_request_at = asyncio.get_running_loop().time()
             if isinstance(result, dict):
                 if result.get("verification_required"):
                     window_open = _pending_page is not None and not _pending_page.is_closed()
                     result["verification_window_opened"] = window_open
                     result["already_paused"] = False
                     wait_seconds = _resolve_wait_seconds(operation, args, kwargs)
-                    if window_open and not _silent_after_resume and wait_seconds > 0:
+                    if window_open and not is_interactive_desktop():
+                        desktop = current_desktop_name() or "hidden"
+                        _detach_listener(_pending_page)
+                        await close_repeated_page(_pending_page)
+                        _pending_page = None
+                        result["interactive_desktop"] = False
+                        result["desktop_name"] = desktop
+                        result["verification_state"] = "non_interactive_desktop"
+                        result["verification_window_opened"] = False
+                        result["verification_waited"] = False
+                        result["message"] = (
+                            f"当前进程运行在非交互隐藏桌面（{desktop}），浏览器窗口无法显示在屏幕上。"
+                            "请改用宿主直接注册的 cnki-local MCP 工具完成人工验证。"
+                        )
+                    elif window_open and not _silent_after_resume and wait_seconds > 0:
                         resumed, waited, state = await _wait_for_manual_verification(wait_seconds)
                         if resumed:
                             try:
@@ -166,11 +224,20 @@ def guard_operation(operation):
                         else:
                             result["verification_waited"] = True
                             result["waited_seconds"] = waited
+                            result["verification_state"] = state
                             result["verification_window_opened"] = (
                                 _pending_page is not None and not _pending_page.is_closed()
                             )
-                            if state == "verification_page_closed":
-                                result["message"] = "验证页已关闭或再次跳回验证，知网仍暂停。需要再次尝试时请明确恢复。"
+                            if state == "verification_repeated":
+                                result["message"] = (
+                                    "验证通过后知网再次跳回验证页，已自动关闭该任务页并保持暂停"
+                                    "（通常为站点反自动化风控拒绝当前自动化会话，或网络出口跳变导致验证票据失效）。"
+                                    "请勿连续提交验证，待确认可正常访问后再明确恢复。"
+                                )
+                            elif state == "verification_page_closed":
+                                result["message"] = "验证页已关闭，知网仍暂停。若已完成验证，请明确恢复再继续。"
+                    if _verification_trace and isinstance(result, dict) and result.get("verification_required"):
+                        result["verification_trace"] = list(_verification_trace)
                 else:
                     _silent_after_resume = False
             if not (_pending_page is not None and not _pending_page.is_closed()):
@@ -261,19 +328,26 @@ async def _active_document(page):
 
 
 async def pause_for_verification(page):
-    global _pending_page, _pending_listener, _last_navigation
-    _last_navigation = asyncio.get_running_loop().time()
+    global _pending_page, _pending_listener, _last_navigation, _repeated_redirect, _verification_trace, _trace_started_at
+    now = asyncio.get_running_loop().time()
+    _last_navigation = now
+    _trace_started_at = now
+    _repeated_redirect = False
+    _verification_trace = [_trace_entry("detected", getattr(page, "url", "") or "")]
     left_challenge = False
 
     def navigated(frame):
         nonlocal left_challenge
-        global _pending_listener, _last_navigation, _repeat_task
+        global _pending_listener, _last_navigation, _repeat_task, _repeated_redirect
         if frame != page.main_frame or page is not _pending_page:
             return
         _last_navigation = asyncio.get_running_loop().time()
+        _verification_trace.append(_trace_entry("navigated", frame.url))
         if not verification_url(frame.url):
             left_challenge = True
         elif left_challenge:
+            _repeated_redirect = True
+            _verification_trace.append(_trace_entry("repeated_redirect_stopped", frame.url))
             page.remove_listener("framenavigated", navigated)
             if _pending_listener is navigated:
                 _pending_listener = None
@@ -289,10 +363,12 @@ async def pause_for_verification(page):
         return
     _pending_listener = navigated
     page.on("framenavigated", navigated)
-    try:
-        await bring_to_front(page)
-    except BrowserError:
-        pass
+    if is_interactive_desktop():
+        try:
+            focused = await bring_to_front(page)
+            print(f"知网验证窗口置前状态：focused={focused}", file=sys.stderr, flush=True)
+        except BrowserError:
+            pass
 
 
 async def pause_if_active(page):

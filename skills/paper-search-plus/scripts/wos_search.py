@@ -1,6 +1,6 @@
 """Search WoS Core Collection using a dedicated Playwright browser profile."""
 from wos_delivery import deliver
-from cnki.foreground import background_args, bring_to_front, minimize_window
+from cnki.foreground import background_args, bring_to_front, current_desktop_name, is_interactive_desktop, minimize_window
 from cnki.quality import observed_order
 import asyncio
 from contextlib import asynccontextmanager
@@ -237,6 +237,23 @@ def _extract_index_codes(labels: list[str]) -> list[str]:
     return codes
 
 
+def _clean_wos_abstract(dom_abstract: str | None, body: str) -> str | None:
+    """Return clean abstract text, rejecting heading-only DOM captures like 'Abstract'."""
+    if dom_abstract:
+        cleaned = re.sub(r"^\s*abstract\s*:?\s*", "", dom_abstract, flags=re.I).strip()
+        if cleaned:
+            return cleaned
+    abstract_match = re.search(
+        r"(?ms)^Abstract\s*\n(.+?)(?=\n(?:Keywords|Author Information|Categories(?:\s*/\s*Classification)?|Funding|Citation Network|Document Information|Journal information|See more data fields)\b|\Z)",
+        body or "",
+    )
+    if abstract_match:
+        cleaned = re.sub(r"^\s*abstract\s*:?\s*", "", abstract_match[1], flags=re.I).strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
 def _parse_inline_biblio(body: str) -> dict[str, str | None]:
     """Fallback extractor for WoS full-record lines where Volume/Issue/Page concatenate without spaces."""
     vol = re.search(
@@ -349,6 +366,26 @@ async def _extract_full_record_data(page, record):
         const editions = readAll('[data-ta^="FullRRPTa-editionWOS."]');
         const jcrEditions = readAll('[data-ta^="Sidenav-0-JCR-edition_"]');
         const docTypes = readAll('[data-ta^="FullRTa-doctype-"]');
+        const isAbstractHeading = text => /^abstract\\s*:?$/i.test(text);
+        const readAbstract = () => {
+            const basic = readAll('[data-ta="FullRTa-abstract-basic"]')
+                .filter(t => !isAbstractHeading(t));
+            if (basic.length) return basic.join('\\n');
+            const candidates = [...document.querySelectorAll('[data-ta="FullRTa-abstract-view"], [data-ta^="FullRTa-abstract"]')]
+                .filter(el => {
+                    const ta = (el.getAttribute('data-ta') || '').toLowerCase();
+                    if (ta.includes('title') || ta.includes('label') || ta.includes('heading') || ta.includes('header')) {
+                        return false;
+                    }
+                    const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                    return Boolean(txt) && !isAbstractHeading(txt);
+                });
+            const top = candidates.filter(el => !candidates.some(other => other !== el && other.contains(el)));
+            const texts = top
+                .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim().replace(/^abstract\\s*:?\\s*/i, '').trim())
+                .filter(Boolean);
+            return texts.length ? [...new Set(texts)].join('\\n') : null;
+        };
         const oaLinks = [...document.querySelectorAll('app-full-record-links a, app-full-record-links button')]
             .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
             .filter(t => /free full text|free published|free accepted|free submitted|open access/i.test(t));
@@ -364,7 +401,7 @@ async def _extract_full_record_data(page, record):
             pubdate: readOne('[data-ta="FullRTa-pubdate"]'),
             doi: readOne('[data-ta="FullRTa-DOI"]'),
             document_types: docTypes,
-            abstract: readOne('[data-ta="FullRTa-abstract-basic"], [data-ta^="FullRTa-abstract"]'),
+            abstract: readAbstract(),
             editions: editions,
             jcr_editions: jcrEditions,
             oa_labels: [...new Set(oaLinks)],
@@ -389,10 +426,6 @@ async def _extract_full_record_data(page, record):
     doi_dom = dom.get("doi")
     doi_match = re.search(r"(?m)^DOI\s*(10\.\d+/\S+)", body)
     doi_val = doi_dom if (doi_dom and re.fullmatch(r"10\.\d+/\S+", doi_dom)) else (doi_match[1] if doi_match else None)
-    abstract_match = re.search(
-        r"(?ms)^Abstract\s*\n(.+?)(?=\n(?:Keywords|Author Information|Categories|Funding|Citation Network|Document Information)\b|\Z)",
-        body,
-    )
     year = re.search(r"\b(?:19|20)\d{2}\b", date or "")
     raw_editions = dom.get("editions") or ([field("Web of Science Index")] if field("Web of Science Index") else [])
     index_codes = _extract_index_codes(raw_editions) or _extract_index_codes(dom.get("jcr_editions") or [])
@@ -417,7 +450,7 @@ async def _extract_full_record_data(page, record):
         "doi": doi_val,
         "citations": int(citations[1].replace(",", "")) if citations else record.get("citations"),
         "citation_scope": "WOSCC",
-        "abstract": dom.get("abstract") or (abstract_match[1].strip() if abstract_match else None),
+        "abstract": _clean_wos_abstract(dom.get("abstract"), body),
         "open_access": bool(oa_labels) or bool(record.get("open_access")),
         "open_access_labels": oa_labels,
     })
@@ -447,6 +480,20 @@ async def wait_for_search_form(page, session, login_wait):
                     return failure
                 continue
             if login_until is None:
+                if not is_interactive_desktop():
+                    desktop = current_desktop_name() or "hidden"
+                    return {
+                        "status": "institutional_login_pending",
+                        "host": location.hostname,
+                        "waited_seconds": 0,
+                        "interactive_desktop": False,
+                        "desktop_name": desktop,
+                        "window_foreground_confirmed": False,
+                        "message": (
+                            f"当前进程运行在非交互隐藏桌面（{desktop}），无法弹出 WoS 机构登录窗口。"
+                            "请改用宿主直接注册的 wos-local MCP 工具完成登录。"
+                        ),
+                    }
                 login_until = loop.time() + login_wait
                 foreground = await bring_to_front(page)
                 print(f"Waiting up to {login_wait}s for WoS sign-in", file=sys.stderr, flush=True)

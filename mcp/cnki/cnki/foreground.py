@@ -7,6 +7,39 @@ import sys
 from uuid import uuid4
 
 
+def current_desktop_name() -> str | None:
+    """Return the active Windows desktop name (e.g. 'Default' or an isolated sandbox desktop)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetThreadDesktop.argtypes = (wintypes.DWORD,)
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        user32.GetUserObjectInformationW.argtypes = (
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+        )
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not hdesk:
+            return None
+        buf = ctypes.create_unicode_buffer(256)
+        needed = wintypes.DWORD()
+        if user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            return buf.value or None
+    except Exception:
+        return None
+    return None
+
+
+def is_interactive_desktop() -> bool:
+    """Return False when running inside a hidden Windows desktop (such as a sandboxed CLI runner)."""
+    if sys.platform != "win32":
+        return True
+    name = current_desktop_name()
+    return name is None or name.casefold() == "default"
+
+
 def _process_name(hwnd, user32):
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
@@ -33,16 +66,28 @@ def _process_name(hwnd, user32):
 
 def _activate(marker: str, process_name: str | None = None):
     user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handles = []
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
     user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.IsIconic.argtypes = (wintypes.HWND,)
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
     user32.ShowWindowAsync.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.BringWindowToTop.argtypes = (wintypes.HWND,)
     user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    )
     user32.FlashWindow.argtypes = (wintypes.HWND, wintypes.BOOL)
     user32.GetLastActivePopup.argtypes = (wintypes.HWND,)
     user32.GetLastActivePopup.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
     @callback_type
     def visit(hwnd, _):
@@ -62,8 +107,42 @@ def _activate(marker: str, process_name: str | None = None):
         popup = user32.GetLastActivePopup(hwnd)
         if popup and user32.IsWindowVisible(popup):
             hwnd = popup
-    user32.ShowWindowAsync(hwnd, 9)
-    user32.SetForegroundWindow(hwnd)
+
+    SW_SHOW = 5
+    SW_RESTORE = 9
+    HWND_TOPMOST = wintypes.HWND(-1)
+    HWND_NOTOPMOST = wintypes.HWND(-2)
+    SWP_FLAGS = 0x0001 | 0x0002 | 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    else:
+        user32.ShowWindow(hwnd, SW_SHOW)
+
+    # Pulse TOPMOST -> NOTOPMOST so the window rises above all normal windows even when
+    # Windows foreground lock blocks plain SetForegroundWindow from a background process.
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS)
+    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_FLAGS)
+
+    fg_hwnd = user32.GetForegroundWindow()
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached_fg = False
+    attached_target = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if target_tid and target_tid != cur_tid:
+            attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached_target:
+            user32.AttachThreadInput(cur_tid, target_tid, False)
+        if attached_fg:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
     focused = user32.GetForegroundWindow() == hwnd
     if not focused:
         user32.FlashWindow(hwnd, True)
@@ -161,6 +240,7 @@ async def bring_to_front(page) -> bool:
     await page.bring_to_front()
     if sys.platform != "win32":
         return False
+    await asyncio.sleep(0.12)
     marker = "Paper Search " + uuid4().hex
     title = None
     try:
@@ -175,7 +255,12 @@ async def bring_to_front(page) -> bool:
                 if attempt == 2 or "Execution context was destroyed" not in str(error):
                     raise
                 await asyncio.sleep(0.2)
-        for _ in range(8):
+        for attempt in range(12):
+            if attempt > 0:
+                try:
+                    await page.evaluate("(m) => { if (document.title !== m) document.title = m; }", marker)
+                except Exception:
+                    pass
             focused = await asyncio.to_thread(_activate, marker)
             if focused is not None:
                 return focused

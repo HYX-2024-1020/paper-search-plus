@@ -13,7 +13,8 @@
 ## 原文及验证
 
 - cnki_download_pdf 接受真实详情链接、原文目录绝对路径和题名。优先 PDF，可能返回 CAJ。根据首页身份核对后才计为已核验。
-- 同一知网浏览器会话的检索、详情和下载顺序运行，并在无待验证/待登录页空闲约 20 秒后自动关闭 Edge 释放 `PROFILE_DIR` 锁（被占用时返回 `profile_in_use`）。本轮首次新触发验证时记录暂停标记并置前现有验证页，按 `captcha_wait`（默认 30 秒）被动观察原标签页：人工通过且稳定 ≥ 4 秒后自动续办一次，若再次跳回验证入口则立即关闭该任务页并保持暂停，超时返回 `verification_required` 与 `verification_waited: true`。若调用前跨进程暂停标记已存在，则直接返回 `already_paused: true` 与 `verification_window_opened: false`，不弹窗、不等待、不自动轮询恢复。用户明确要求恢复后调用 `cnki_resume_after_verification`，确认可继续后按检查点重放待办。Windows 常规检索使用最小化窗口和后台标签页。
+- 同一知网浏览器会话的检索、详情和下载顺序运行，并在连续检索/详情/下载请求间自动施加礼貌间隔（默认 `CNKI_MIN_REQUEST_INTERVAL=2.5` 秒加随机抖动），避免高频连刷触发整站风控；无待验证/待登录页空闲约 20 秒后自动关闭 Edge 释放 `PROFILE_DIR` 锁（被占用时返回 `profile_in_use`）。登录探测访问正常检索首页 `https://kns.cnki.net/kns8s/` 并同时识别 CARSI 与校园网 IP 自动登录 Cookie（`Ecp_LoginStuts`/`LID`/`c_m_LinID`）。
+- 本轮首次新触发验证时记录暂停标记并置前现有验证页，按 `captcha_wait`（默认 30 秒）被动观察原标签页：人工通过且稳定 ≥ 4 秒后自动续办一次；若再次跳回验证入口则立即关闭该任务页并保持暂停，同时在返回结果中附带 `verification_state`（区分 `verification_repeated` / `verification_page_closed` / `non_interactive_desktop`）与 `verification_trace` 跳转轨迹。若运行在非交互隐藏桌面（如沙箱终端 `exebox-...`）则立即短路关闭隐藏页并提示改由宿主直连 MCP 工具完成人工验证。若调用前跨进程暂停标记已存在，则直接返回 `already_paused: true` 与 `verification_window_opened: false`，不弹窗、不等待、不自动轮询恢复。用户明确要求恢复后调用 `cnki_resume_after_verification`，确认可继续后按检查点重放待办。Windows 常规检索使用最小化窗口和后台标签页。
 - 收到 HTTP 429 时保留 Retry-After。明确 HTTP 403 和安全验证分别处理。条目无权下载时记录站点状态并尝试用户允许的合法全文来源。
 - 完整工作流把已核实的两库题录交给共享 archive_selection。历史 cnki_import_to_zotero 仍用于兼容既有期刊调用。旧 cnki_batch 的下载与入库默认值保持不变，完整跨库检索按 Skill 流程先精选再下载。
 

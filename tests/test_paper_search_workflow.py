@@ -134,11 +134,23 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             return False
         page.locator.return_value.is_visible = redirected
         state = {"keep_open": False}
-        with patch.object(wos_search, "bring_to_front", AsyncMock(return_value=True)):
+        with patch.object(wos_search, "bring_to_front", AsyncMock(return_value=True)), \
+             patch.object(wos_search, "is_interactive_desktop", return_value=True):
             result = await wos_search.wait_for_search_form(page, state, login_wait=0)
         self.assertEqual(result["status"], "institutional_login_pending")
         self.assertTrue(state["keep_open"])
         page.goto.assert_not_called()
+
+        # Hidden/sandboxed desktop must short-circuit without foregrounding or waiting
+        state_hidden = {"keep_open": False}
+        with patch.object(wos_search, "is_interactive_desktop", return_value=False), \
+             patch.object(wos_search, "current_desktop_name", return_value="exebox-TEST"):
+            hidden_res = await wos_search.wait_for_search_form(page, state_hidden, login_wait=30)
+        self.assertEqual(hidden_res["status"], "institutional_login_pending")
+        self.assertFalse(hidden_res["interactive_desktop"])
+        self.assertEqual(hidden_res["desktop_name"], "exebox-TEST")
+        self.assertEqual(hidden_res["waited_seconds"], 0)
+        self.assertFalse(state_hidden["keep_open"])
 
     async def test_cnki_silent_after_resume_resets_after_clean_operation_and_detaches_listener(self):
         from cnki import verification as gate
@@ -467,12 +479,42 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(gate, "_pause_file", marker),
               patch.object(gate, "_pending_page", None),
               patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "is_interactive_desktop", return_value=True),
               patch.object(gate, "_wait_for_manual_verification", AsyncMock(return_value=(True, 3, "resumed"))) as wait_mock,
               patch.object(cnki_browser, "schedule_idle_close", Mock())):
             res2 = await fresh_op(captcha_wait=5)
         wait_mock.assert_awaited_once_with(5)
         self.assertEqual(attempts, 2)
         self.assertEqual(res2["status"], "ok")
+
+        # Non-interactive hidden desktop short-circuits wait immediately and closes hidden tab
+        marker.unlink(missing_ok=True)
+        hidden_page = Mock()
+        hidden_page.is_closed.return_value = False
+        hidden_page.close = AsyncMock()
+
+        @gate.guard_operation
+        async def hidden_op(captcha_wait: int = 30):
+            gate._pending_page = hidden_page
+            marker.touch()
+            return gate.verification_result()
+
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", None),
+              patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "is_interactive_desktop", return_value=False),
+              patch.object(gate, "current_desktop_name", return_value="exebox-SANDBOX"),
+              patch.object(gate, "minimize_window", AsyncMock()),
+              patch.object(gate, "_wait_for_manual_verification", AsyncMock()) as hidden_wait_mock,
+              patch.object(cnki_browser, "schedule_idle_close", Mock())):
+            res_hidden = await hidden_op(captcha_wait=60)
+        hidden_wait_mock.assert_not_awaited()
+        hidden_page.close.assert_awaited_once()
+        self.assertFalse(res_hidden["interactive_desktop"])
+        self.assertEqual(res_hidden["desktop_name"], "exebox-SANDBOX")
+        self.assertEqual(res_hidden["verification_state"], "non_interactive_desktop")
+        self.assertFalse(res_hidden["verification_window_opened"])
+        self.assertFalse(res_hidden["verification_waited"])
 
         # Already waited in MCP: workflow wait_for_cnki_verification must not double-wait
         waited_res = gate.verification_result(already_paused=False, verification_window_opened=True,
@@ -601,3 +643,64 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["authors"], ["张三", "李四"])
         self.assertEqual(second["doi"], "10.1000/cnki1")
         self.assertEqual(second["directions"], ["D2"])
+
+    def test_wos_clean_abstract_rejects_heading_only_capture(self):
+        body = (
+            "Title Line\n"
+            "Abstract\n"
+            "Background: Self-help interventions reduce depressive symptoms.\n"
+            "Methods: A randomized controlled trial was conducted.\n"
+            "Keywords\n"
+            "depression; self-help\n"
+        )
+        # Heading-only DOM capture must fall back to body extraction
+        self.assertEqual(
+            wos_search._clean_wos_abstract("Abstract", body),
+            "Background: Self-help interventions reduce depressive symptoms.\n"
+            "Methods: A randomized controlled trial was conducted.",
+        )
+        self.assertEqual(
+            wos_search._clean_wos_abstract("Abstract:", body),
+            "Background: Self-help interventions reduce depressive symptoms.\n"
+            "Methods: A randomized controlled trial was conducted.",
+        )
+        # DOM capture with leading heading prefix is stripped cleanly
+        self.assertEqual(
+            wos_search._clean_wos_abstract("Abstract: Real abstract text.", ""),
+            "Real abstract text.",
+        )
+        # Empty input yields None
+        self.assertIsNone(wos_search._clean_wos_abstract("Abstract", "No abstract section"))
+
+    async def test_cnki_campus_cookie_recognition_and_polite_interval(self):
+        import time
+        from urllib.parse import quote
+        from cnki import browser as cnki_browser, verification as gate
+
+        ctx = Mock()
+        future = time.time() + 3600
+        past = time.time() - 60
+        login_json = quote('{"ShowName":"长安大学","UserName":"chd"}')
+        ctx.cookies = AsyncMock(return_value=[
+            {"name": "Ecp_LoginStuts", "value": login_json, "expires": future},
+            {"name": "LID", "value": "abc", "expires": future},
+            {"name": "Ecp_session", "value": "stale", "expires": past},
+        ])
+        sig = await cnki_browser._cookie_login_signals(ctx)
+        self.assertTrue(sig["hit"])
+        self.assertEqual(sig["org"], "长安大学")
+        self.assertIn("Ecp_LoginStuts", sig["names"])
+        self.assertNotIn("Ecp_session", sig["names"])
+
+        # Polite interval sleeps when consecutive throttled operations happen too quickly
+        slept = []
+        async def fake_sleep(sec):
+            slept.append(sec)
+
+        with (patch.object(gate, "MIN_REQUEST_INTERVAL", 2.0),
+              patch.object(gate, "_last_request_at", gate.asyncio.get_running_loop().time()),
+              patch.object(gate.asyncio, "sleep", fake_sleep)):
+            await gate._apply_polite_interval("details")
+            await gate._apply_polite_interval("check_login_status")
+        self.assertEqual(len(slept), 1)
+        self.assertGreaterEqual(slept[0], 1.5)
