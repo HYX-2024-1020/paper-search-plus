@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import unicodedata
 from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 import pymupdf
+from cnki.foreground import background_page
 from playwright.async_api import Error as BrowserError
 
 MAX_PDF_BYTES = 100 * 1024 * 1024
@@ -66,17 +68,25 @@ def pdf_destination(title: str, doi: str | None, output_path: str | None,
     return destination
 
 
+def _clean_doi(value: str | None) -> str | None:
+    cleaned = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (value or "").strip(), flags=re.I)
+    return cleaned or None
+
+
 def pdf_matches(data, title, doi=None):
     if not data.startswith(b"%PDF-"):
         return False
     with pymupdf.open(stream=data, filetype="pdf") as doc:
+        if doc.page_count == 0:
+            return False
         front = doc[0].get_text()
     def normalize(value):
-        return re.sub(r"\W+", "", value.casefold())
+        return re.sub(r"\W+", "", unicodedata.normalize("NFKC", value).casefold())
     normalized_title = normalize(title)
+    clean_doi = _clean_doi(doi)
     return ((bool(normalized_title) and normalized_title in normalize(front))
-            or bool(doi and re.search(re.escape(doi) + r"(?=\s|$|[.,;:)\]>，。；）](?:\s|$))",
-                                     front, re.IGNORECASE)))
+            or bool(clean_doi and re.search(re.escape(clean_doi) + r"(?=\s|$|[.,;:)\]>，。；）](?:\s|$))",
+                                            unicodedata.normalize("NFKC", front), re.IGNORECASE)))
 
 
 def save_verified_pdf(data, title, doi, destination):
@@ -96,6 +106,7 @@ def save_verified_pdf(data, title, doi, destination):
 async def resolve_full_text(title: str, output_path: str | None = None, doi: str | None = None,
                             publisher_url: str | None = None, output_dir: str | None = None) -> dict:
     """Fetch and verify an authorized PDF. Use output_dir for a title-based filename."""
+    doi = _clean_doi(doi)
     if doi and not re.fullmatch(r"10\.\d+/\S+", doi):
         return {"full_text_status": "invalid_doi"}
     if not title.strip():
@@ -120,6 +131,7 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                     if response.is_error:
                         errors.add(response.status_code)
                         return None
+                    attempted.add(str(response.url))
                     data = bytearray()
                     html_page = landing and "html" in response.headers.get("content-type", "").lower()
                     async for block in response.aiter_bytes():
@@ -167,6 +179,20 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                     result = await attempt(location.get("landing_page_url"), landing=True)
                     if result:
                         return result
+            # OSTI exposes accepted manuscripts and publisher copies by exact DOI.
+            try:
+                response = await client.get("https://www.osti.gov/api/v1/records",
+                                            params={"doi": doi}, timeout=5)
+                response.raise_for_status()
+                rows = response.json()
+                for row in rows if isinstance(rows, list) else []:
+                    if not isinstance(row, dict) or str(row.get("doi")).casefold() != doi.casefold():
+                        continue
+                    for link in row.get("links", []):
+                        if link.get("rel") == "fulltext" and (result := await attempt(link.get("href"))):
+                            return result
+            except (httpx.HTTPError, ValueError):
+                pass
         else:
             oa_lookup = "doi_missing"
     return {"full_text_status": "authorized_pdf_unavailable", "http_statuses": sorted(errors),
@@ -210,13 +236,15 @@ async def save_pdf(page, record, destination, doi):
         try:
             response = await page.request.get(url, headers={"Referer": referer}, timeout=12000)
             try:
+                tried.add(response.url)
                 attempt.update(http_status=response.status, host=urlsplit(response.url).hostname)
                 if not response.ok:
                     attempt["result"] = "http_error"
                     return None, None
                 media = response.headers.get("content-type", "").lower()
+                disposition = response.headers.get("content-disposition", "").lower()
                 size = response.headers.get("content-length", "")
-                if "application/pdf" in media or "application/octet-stream" in media:
+                if ("pdf" in media or "octet-stream" in media or ".pdf" in disposition):
                     if size.isdigit() and int(size) > MAX_PDF_BYTES:
                         attempt["result"] = "file_too_large"
                         return None, None
@@ -254,7 +282,7 @@ async def save_pdf(page, record, destination, doi):
             return result
         if not article_url or urlsplit(article_url).scheme != "https":
             continue
-        tab = await page.context.new_page()
+        tab = await background_page(page.context)
         try:
             await tab.goto(article_url, referer=page.url, wait_until="domcontentloaded", timeout=12000)
             for pdf_url in (await article_links(tab, publisher=True))[:3]:
@@ -264,7 +292,11 @@ async def save_pdf(page, record, destination, doi):
         except BrowserError:
             attempts.append({"host": urlsplit(url).hostname, "result": "navigation_failed"})
         finally:
-            await tab.close()
+            if not tab.is_closed():
+                try:
+                    await tab.close()
+                except Exception:
+                    pass
     result = await resolve_full_text(record["title"], str(destination), doi)
     result["publisher_attempts"] = attempts
     return result
@@ -288,7 +320,8 @@ async def export_ris(page, record, path):
 
 
 async def deliver(page, record, directory, full_text, collection):
-    await page.goto(record["url"], wait_until="domcontentloaded", timeout=35000)
+    if page.url != record["url"]:
+        await page.goto(record["url"], wait_until="domcontentloaded", timeout=35000)
     stem = delivery_stem(record["title"], accession=record["accession"])
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (stem + ".ris")
@@ -310,4 +343,5 @@ async def deliver(page, record, directory, full_text, collection):
         record.update(await save_pdf(page, record, directory / (stem + ".pdf"), doi))
     if collection and record.get("pdf_path") and record.get("ris_path"):
         from wos_archive import wos_archive
-        record["archive"] = await wos_archive(str(path), record["pdf_path"], record["full_text_url"], collection)
+        source_url = record.get("full_text_url") or record["url"]
+        record["archive"] = await wos_archive(str(path), record["pdf_path"], source_url, collection)

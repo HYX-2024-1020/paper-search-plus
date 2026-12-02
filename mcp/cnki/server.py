@@ -16,14 +16,17 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+from playwright.async_api import Error as BrowserError
 from mcp.server.fastmcp import FastMCP
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env")
 
 from cnki.browser import _cookie_login_signals, check_login_status, get_context, save_cookies, close_context
-from cnki.verification import DEFAULT_WAIT
-from cnki.foreground import bring_to_front
+from cnki.verification import (
+    DEFAULT_WAIT, guard_operation, pause_if_active, resume_after_verification, verification_result,
+)
+from cnki.foreground import background_page, bring_to_front, minimize_window
 from cnki.search import search_papers, search_multi_sort
 from cnki.download import download_paper, batch_download
 from cnki.zotero import (
@@ -52,6 +55,7 @@ PDF_DIR = os.getenv("PDF_DIR", str(Path(__file__).resolve().parent / "downloads"
 # ─────────────────────────────────────────────────────────────
 
 @mcp.tool()
+@guard_operation
 async def cnki_login_status() -> dict:
     """
     检查当前 CNKI 登录状态。
@@ -67,6 +71,7 @@ async def cnki_login_status() -> dict:
 # ─────────────────────────────────────────────────────────────
 
 @mcp.tool()
+@guard_operation
 async def cnki_open_login_page(wait_seconds: int = DEFAULT_WAIT) -> dict:
     """
     打开 CNKI 机构登录页，等待用户手动完成登录，然后自动保存 Cookie。
@@ -84,37 +89,72 @@ async def cnki_open_login_page(wait_seconds: int = DEFAULT_WAIT) -> dict:
         {"opened": bool, "cookies_saved": int, "message": str}
     """
     ctx = await get_context()
-    page = await ctx.new_page()
-    await page.goto("https://www.cnki.net", wait_until="domcontentloaded", timeout=20_000)
-    await page.wait_for_timeout(1500)
-
-    # 尝试自动点击"机构登录"入口
-    for sel in ["a:has-text('机构登录')", "a:has-text('登录')", "#loginBtn", ".login-btn"]:
-        try:
-            if await page.is_visible(sel, timeout=1500):
-                await page.click(sel)
-                break
-        except Exception:
-            pass
-
-    foreground = await bring_to_front(ctx.pages[-1])
-    print(f"Waiting up to {wait_seconds}s for CNKI institutional login", file=sys.stderr, flush=True)
-    # 等待用户操作
+    page = await background_page(ctx)
+    verification = False
     login_detected = False
-    for _ in range(max(0, wait_seconds)):
-        if (await _cookie_login_signals(ctx))["hit"]:
-            login_detected = True
-            break
-        await asyncio.sleep(1)
+    try:
+        try:
+            await page.goto("https://www.cnki.net", wait_until="domcontentloaded", timeout=20_000)
+        except BrowserError:
+            if not page.is_closed() and await pause_if_active(page):
+                verification = True
+                return verification_result()
+            raise
+        await page.wait_for_timeout(1500)
+        if await pause_if_active(page):
+            verification = True
+            return verification_result()
 
-    if os.getenv("COOKIE_FILE"):
-        n = await save_cookies(ctx)
-    else:
-        n = 0
-    return {"opened": True, "session_detected": login_detected, "cookies_saved": n,
-            "status": "ok" if login_detected else "cnki_login_pending",
-            "window_foreground_confirmed": foreground,
-            "message": "机构登录窗口已保留，浏览器使用独立的持久化配置。"}
+        # 尝试自动点击"机构登录"入口
+        for sel in ["a:has-text('机构登录')", "a:has-text('登录')", "#loginBtn", ".login-btn"]:
+            try:
+                if await page.is_visible(sel, timeout=1500):
+                    await page.click(sel)
+                    await asyncio.sleep(0.5)
+                    break
+            except Exception:
+                pass
+
+        alive_pages = [p for p in ctx.pages if not p.is_closed()]
+        login_page = alive_pages[-1] if alive_pages else page
+        foreground = await bring_to_front(login_page)
+        print(f"Waiting up to {wait_seconds}s for CNKI institutional login", file=sys.stderr, flush=True)
+        # 等待用户操作
+        for _ in range(max(0, wait_seconds)):
+            if not login_page.is_closed() and await pause_if_active(login_page):
+                verification = True
+                return verification_result()
+            if (await _cookie_login_signals(ctx))["hit"]:
+                login_detected = True
+                break
+            await asyncio.sleep(1)
+
+        if login_detected and not login_page.is_closed():
+            await minimize_window(login_page)
+        if os.getenv("COOKIE_FILE"):
+            n = await save_cookies(ctx)
+        else:
+            n = 0
+        return {"opened": True, "session_detected": login_detected, "cookies_saved": n,
+                "status": "ok" if login_detected else "cnki_login_pending",
+                "window_foreground_confirmed": foreground,
+                "message": "机构登录窗口已保留，浏览器使用独立的持久化配置。"}
+    finally:
+        if login_detected and not verification and not page.is_closed():
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+
+@mcp.tool()
+async def cnki_resume_after_verification(continue_once: bool = False) -> dict:
+    """Only call after the user explicitly requests resumption of paused CNKI access.
+
+    Reads an existing verification tab, if available, without opening or
+    refreshing any page. Retry the interrupted request separately on success.
+    """
+    return await resume_after_verification(continue_once)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -206,13 +246,12 @@ async def cnki_download_pdf(
     """
     下载单篇论文的 PDF 或 CAJ 文件。
 
-    触发 CNKI 人机验证时，浏览器窗口保持打开，控制台打印提示，
-    等待用户在浏览器中手动完成验证后自动重试。
+    触发 CNKI 人机验证时保留浏览器标签页，暂停此配置的知网请求，等待明确恢复。
 
     Args:
         detail_url:   论文详情页 URL（来自 cnki_search 结果的 url 字段）
         title:        论文标题，用于文件命名（可选）
-        captcha_wait: 等待用户完成验证码的最长秒数，默认 30；0 = 不等待直接跳过
+        captcha_wait: 兼容旧调用保留。检测到验证时立即暂停
 
     Returns:
         {"success": bool, "captcha": bool, "file_path": str, "format": str, "message": str}
@@ -279,7 +318,7 @@ async def cnki_batch(
     下载风控策略：
       - 两篇之间随机等待 download_interval_min～download_interval_max 秒（默认 6-12 秒）。
       - 触发 CNKI 人机验证时，自动暂停并在控制台提示用户在浏览器中手动完成验证，
-        等待最多 captcha_wait 秒后自动重试当前文件。
+        暂停此配置，等待明确恢复。
       - 验证后额外延长等待（= download_interval_max × 2），保证服务端冷却。
 
     元数据预览（仅当 download_pdf=True 时触发）：
@@ -299,7 +338,7 @@ async def cnki_batch(
         db_code:                数据库代码（默认 CJFD=期刊）
         download_interval_min:  两篇之间最小间隔秒数，默认 6.0
         download_interval_max:  两篇之间最大间隔秒数，默认 12.0
-        captcha_wait:           验证码等待上限秒数，默认 30；0 = 不等待直接跳过
+        captcha_wait:           兼容旧调用保留。检测到验证时立即暂停
 
     Returns:
         {
@@ -358,7 +397,7 @@ async def cnki_batch(
         )
         result["download"] = dl_result
         if dl_result.get("verification_required"):
-            result.update(verification_required=True, message="人工验证超时，批处理已停止。")
+            result.update(verification_required=True, message="检测到安全验证，知网已暂停，批处理已停止。")
             return result
         for paper, dl in zip(papers, dl_result.get("results", [])):
             if dl.get("success") and dl.get("file_path"):

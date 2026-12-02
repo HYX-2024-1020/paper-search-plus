@@ -90,6 +90,18 @@ class LocalLibrary:
         response.raise_for_status()
         return response.json()
 
+    async def read_all(self, route, page_size=100, **params):
+        items = []
+        start = 0
+        while True:
+            batch = await self.read(route, limit=page_size, start=start, **params)
+            if not isinstance(batch, list):
+                return batch
+            items.extend(batch)
+            if len(batch) < page_size:
+                return items
+            start += len(batch)
+
     async def write(self, method, route, *, require_reusable=False, **options):
         headers = {**options.pop("headers", {}), "Zotero-Server-ID": self.server_id}
         for _ in range(2):
@@ -150,7 +162,7 @@ class LocalLibrary:
         return result["successful"]["0"]["key"]
 
     async def collection(self, name):
-        rows = await self.read("/collections/top")
+        rows = await self.read_all("/collections/top")
         matches = [row["key"] for row in rows if row["data"]["name"] == name]
         if len(matches) > 1:
             raise ValueError("我的文库存在多个同名顶层集合")
@@ -167,16 +179,19 @@ class LocalLibrary:
         doi = _doi(record.doi)
         for query in dict.fromkeys(filter(None, (doi, record.title))):
             for row in await self.read("/items/top", q=query, qmode="everything"):
+                if row.get("data", {}).get("itemType") in {"note", "attachment", "annotation"}:
+                    continue
                 found[row["key"]] = row
-        exact = [row for row in found.values() if doi and _doi(row["data"].get("DOI")) == doi]
-        if exact:
-            return exact
+            exact = [row for row in found.values() if doi and _doi(row["data"].get("DOI")) == doi]
+            if exact:
+                return exact
         matches = []
         first_author = _title(record.authors[0]) if record.authors else ""
         for row in found.values():
             data = row["data"]
             existing_doi = _doi(data.get("DOI"))
-            if _title(data["title"]) != _title(record.title) or (doi and existing_doi and doi != existing_doi):
+            existing_title = data.get("title") or ""
+            if _title(existing_title) != _title(record.title) or (doi and existing_doi and doi != existing_doi):
                 continue
             if record.year and str(record.year) not in data.get("date", ""):
                 continue
@@ -220,7 +235,7 @@ class LocalLibrary:
         else:
             raise ValueError("Unknown full-text format")
         digest = hashlib.md5(content, usedforsecurity=False).hexdigest()
-        children = await self.read(f"/items/{key}/children")
+        children = await self.read_all(f"/items/{key}/children")
         stored = [row for row in children if row["data"].get("itemType") == "attachment"]
         for row in stored:
             data = row["data"]
@@ -275,13 +290,13 @@ class LocalLibrary:
         else:
             row = existing[0]
             key = row["key"]
-            memberships = row["data"]["collections"]
+            memberships = row["data"].get("collections", [])
             if collection not in memberships:
                 await self.write("PATCH", f"/items/{key}",
                                  headers={"If-Unmodified-Since-Version": str(row["version"])},
                                  json={"collections": [*memberships, collection]})
         saved = await self.read(f"/items/{key}")
-        if collection not in saved["data"]["collections"]:
+        if collection not in saved["data"].get("collections", []):
             raise ValueError("Zotero collection membership verification failed")
         result = {"title": record.title, "item_key": key, "already_exists": bool(existing)}
         try:
@@ -373,7 +388,7 @@ async def reuse_zotero_full_text(record: ArchiveRecord, output_path: str | None 
             matches = await library.match(record)
             if len(matches) != 1:
                 return {"full_text_status": "zotero_record_not_unique_or_missing"}
-            children = await library.read(f"/items/{matches[0]['key']}/children")
+            children = await library.read_all(f"/items/{matches[0]['key']}/children")
             for row in children:
                 item = row["data"]
                 if item.get("contentType") != "application/pdf":

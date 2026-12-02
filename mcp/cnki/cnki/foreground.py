@@ -70,6 +70,85 @@ def _activate(marker: str, process_name: str | None = None):
     return focused
 
 
+def background_args():
+    return ["--start-minimized"] if sys.platform == "win32" else []
+
+
+async def background_page(context):
+    """Open routine tabs behind the selected tab in the dedicated persistent profile."""
+    if sys.platform != "win32":
+        return await context.new_page()
+    anchor = next((p for p in context.pages if not p.is_closed()), None)
+    if anchor is not None:
+        from playwright.async_api import Error as BrowserError
+        session = None
+        try:
+            session = await context.new_cdp_session(anchor)
+            async with context.expect_page() as event:
+                target = await session.send("Target.createTarget", {"url": "about:blank", "background": True})
+            page = await event.value
+            await _minimize_target(session, target)
+            return page
+        except BrowserError:
+            pass
+        finally:
+            if session is not None:
+                try:
+                    await session.detach()
+                except BrowserError:
+                    pass
+    page = await context.new_page()
+    await minimize_window(page)
+    return page
+
+
+async def _minimize_target(session, target=None):
+    from playwright.async_api import Error as BrowserError
+    try:
+        window = await (session.send("Browser.getWindowForTarget", target)
+                        if target is not None else session.send("Browser.getWindowForTarget"))
+        if window["bounds"]["windowState"] != "minimized":
+            await session.send("Browser.setWindowBounds", {
+                "windowId": window["windowId"], "bounds": {"windowState": "minimized"}
+            })
+    except BrowserError:
+        pass
+
+
+async def minimize_window(page):
+    """Minimize only the Chromium window containing the supplied page."""
+    if sys.platform != "win32" or page.is_closed():
+        return
+    from playwright.async_api import Error as BrowserError
+    try:
+        session = await page.context.new_cdp_session(page)
+        try:
+            await _minimize_target(session)
+        finally:
+            await session.detach()
+    except BrowserError:
+        pass
+
+
+async def restore_window(page):
+    """Restore only the Chromium window containing the supplied page if minimized."""
+    if sys.platform != "win32" or page.is_closed():
+        return
+    from playwright.async_api import Error as BrowserError
+    try:
+        session = await page.context.new_cdp_session(page)
+        try:
+            window = await session.send("Browser.getWindowForTarget")
+            if window["bounds"]["windowState"] == "minimized":
+                await session.send("Browser.setWindowBounds", {
+                    "windowId": window["windowId"], "bounds": {"windowState": "normal"}
+                })
+        finally:
+            await session.detach()
+    except BrowserError:
+        pass
+
+
 async def activate_zotero() -> bool:
     if sys.platform == "win32":
         return bool(await asyncio.to_thread(_activate, "", "zotero.exe"))
@@ -77,13 +156,25 @@ async def activate_zotero() -> bool:
 
 
 async def bring_to_front(page) -> bool:
+    if sys.platform == "win32":
+        await restore_window(page)
     await page.bring_to_front()
     if sys.platform != "win32":
         return False
     marker = "Paper Search " + uuid4().hex
     title = None
     try:
-        title = await page.evaluate("(marker) => { const old = document.title; document.title = marker; return old; }", marker)
+        for attempt in range(3):
+            try:
+                title = await page.evaluate(
+                    "(marker) => { const old = document.title; document.title = marker; return old; }",
+                    marker,
+                )
+                break
+            except Exception as error:
+                if attempt == 2 or "Execution context was destroyed" not in str(error):
+                    raise
+                await asyncio.sleep(0.2)
         for _ in range(8):
             focused = await asyncio.to_thread(_activate, marker)
             if focused is not None:

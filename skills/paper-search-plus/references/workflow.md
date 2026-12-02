@@ -27,7 +27,7 @@
 
 `fallback_for` 引用前面已定义的查询。在候选不足、查询失败或样本与请求排序矛盾时执行补查。保留已跑完的查询，可附加检索轮或提高知网详情上限。检查报告中的网站命中、候选读取、数量、来源筛选和年份冲突。
 
-续办优先处理中断的检索。遇到站点拒绝访问时，保留该库的检查点；访问权限恢复后，可在 `search` 阶段加 `--retry-blocked` 重试对应查询。交付阶段也会沿用仍待验证的站点状态。
+续办优先处理中断的检索。知网安全验证暂停跨进程保留。用户明确要求恢复后，先用知网 MCP 的恢复工具或运行 `provider.py cnki resume_after_verification`（stdin 传入 `{}`），再从同一报告续办。遇到站点拒绝访问时，保留该库的检查点；访问权限恢复后，可在 `search` 阶段加 `--retry-blocked` 重试对应查询。交付阶段也会沿用仍待验证的站点状态。
 
 ## 交付阶段
 
@@ -54,4 +54,4 @@ python -X utf8 skills/paper-search-plus/scripts/workflow.py deliver --input sele
 
 只有 Zotero 写入受阻时，授权恢复后运行同一命令并将阶段改为 `archive`。这会复核现有文件、条目和附件，不重新访问知网或 WoS。返回码反映本阶段的 `stage_status`；`status` 反映整轮交付。现有附件全部入库时，归档阶段可完成，整轮仍会列出缺少的原文。
 
-使用装有 MCP 依赖的虚拟环境。默认读取 Codex 用户配置，可用 `--project` 选择工作区配置，或用 `--mcp-config` 指向安装生成的 stdio JSON 或 TOML。两个阶段共用同一份检索证据报告。根据待办重跑同一命令，已完成的查询和已核验文件会复用。新增可公开访问的 PDF 来源时更新 `selection.json`。如果原来源已恢复可用，用 `--retry-missing` 重试曾不可获取的文件。
+使用装有 MCP 依赖的虚拟环境。默认自动发现 Antigravity（`~/.gemini/config/mcp_config.json`）或 Codex（`config.toml`）配置，可用 `--project` 选择工作区配置，或用 `--mcp-config` 指向安装生成的 stdio JSON 或 TOML。两个阶段共用同一份检索证据报告。根据待办重跑同一命令，已完成的查询和已核验文件会复用。新增可公开访问的 PDF 来源时更新 `selection.json`。如果原来源已恢复可用，用 `--retry-missing` 重试曾不可获取的文件。

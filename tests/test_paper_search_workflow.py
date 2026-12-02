@@ -91,6 +91,42 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                                                None, None, plan, state, lambda: None, retry)
         self.assertEqual([c.args[-1]["query"] for c in invoke.await_args_list], ["second", "second"])
 
+    async def test_cnki_redirect_back_to_verification_keeps_profile_paused(self):
+        import asyncio
+        from cnki import verification as gate
+
+        page = Mock()
+        page.main_frame.url = "https://kns.cnki.net/verify/home"
+        page.is_closed.return_value = False
+        page.close = AsyncMock()
+        marker = self.folder / "paused"
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", None),
+              patch.object(gate, "_repeat_task", None),
+              patch.object(gate, "_last_navigation", 0),
+              patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "minimize_window", AsyncMock()),
+              patch.object(gate, "bring_to_front", AsyncMock()),
+              patch.object(gate, "active", AsyncMock(return_value=False))):
+            await gate.pause_for_verification(page)
+            navigate = page.on.call_args.args[1]
+            page.main_frame.url = "https://kns.cnki.net/kns8s/AdvSearch"
+            navigate(page.main_frame)
+            self.assertEqual((await gate.resume_after_verification())["status"], "verification_required")
+            page.main_frame.url = "https://kns.cnki.net/verify/home"
+            navigate(page.main_frame)
+            await asyncio.wait_for(gate._repeat_task, 1)
+            page.close.assert_awaited_once()
+            self.assertTrue(marker.exists())
+            page.is_closed.return_value = True
+            for pending in (page, None):
+                with patch.object(gate, "_pending_page", pending):
+                    state = await gate.resume_after_verification(continue_once=True)
+                    self.assertEqual(state["status"], "verification_page_closed")
+                    self.assertTrue(marker.exists())
+            self.assertEqual((await gate.resume_after_verification())["status"], "resumed")
+            self.assertFalse(marker.exists())
+
     async def test_delayed_wos_redirect_keeps_the_login_tab(self):
         page = Mock(url=wos_search.SEARCH_URL)
         async def redirected():
@@ -103,3 +139,215 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "institutional_login_pending")
         self.assertTrue(state["keep_open"])
         page.goto.assert_not_called()
+
+    async def test_cnki_silent_after_resume_resets_after_clean_operation_and_detaches_listener(self):
+        from cnki import verification as gate
+
+        page = Mock()
+        page.main_frame.url = "https://kns.cnki.net/verify/home"
+        page.is_closed.return_value = False
+        marker = self.folder / "nested" / "paused"
+
+        @gate.guard_operation
+        async def op():
+            return {"status": "ok", "success": True}
+
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", None),
+              patch.object(gate, "_pending_listener", None),
+              patch.object(gate, "_last_navigation", 0.0),
+              patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "minimize_window", AsyncMock()),
+              patch.object(gate, "bring_to_front", AsyncMock()),
+              patch.object(gate, "active", AsyncMock(return_value=False))):
+            await gate.pause_for_verification(page)
+            self.assertTrue(marker.exists())
+            attached_listener = page.on.call_args.args[1]
+            # Simulate >=4s stability window already elapsed
+            gate._last_navigation -= 10
+            state = await gate.resume_after_verification(continue_once=True)
+            self.assertEqual(state["status"], "resumed")
+            self.assertTrue(gate._silent_after_resume)
+            page.remove_listener.assert_called_once_with("framenavigated", attached_listener)
+            self.assertIsNone(gate._pending_listener)
+            # Clean guarded operation resets _silent_after_resume so later verifications still pop up
+            res = await op()
+            self.assertEqual(res["status"], "ok")
+            self.assertFalse(gate._silent_after_resume)
+
+    async def test_delivery_waits_for_cnki_verification_once_and_retries(self):
+        cnki_url = "https://kns.cnki.net/kcms2/article/abstract?v=abc"
+        paper = dict(
+            title="CNKI Test Paper [Review]", year=2025, source="测试期刊",
+            type_label="期刊论文", authors=["张三"], item_type="journalArticle",
+            directions=["planning"], database_urls={"cnki": cnki_url},
+            doi="https://doi.org/10.1234/cnki.test", url=cnki_url,
+        )
+        selection = dict(
+            topic="cnki-test", question="Q?", criteria="C",
+            directions=["planning"], archive=False, selected=[paper], reserves=[],
+        )
+        report = {"search": {"cnki": {"queries": {"q1": {"state": "complete", "result": {"papers": [
+            {"title": paper["title"], "url": cnki_url, "doi": "10.1234/cnki.test"}
+        ]}}}}}}
+        pdf_path = self.folder / "sources" / "ok.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((30, 50), f"{paper['title']}\nDOI: 10.1234/cnki.test")
+            doc.save(pdf_path)
+
+        calls = []
+        async def fake_invoke(client, ops, action, payload):
+            calls.append(action)
+            if action == "reuse_zotero_full_text":
+                return {"full_text_status": "zotero_pdf_unavailable"}
+            if action == "download" and calls.count("download") == 1:
+                return {"status": "verification_required", "verification_required": True,
+                        "verification_window_opened": True}
+            if action == "download":
+                return {"success": True, "status": "ok", "file_path": str(pdf_path)}
+            return {"status": "unexpected"}
+
+        providers = {
+            "wos": {"server": "wos-local", "operations": {}},
+            "cnki": {"server": "cnki-local", "operations": {}},
+        }
+        with (patch.object(delivery, "connect", connection),
+              patch.object(delivery, "invoke", fake_invoke),
+              patch.object(delivery, "wait_for_cnki_verification", AsyncMock(return_value=True)) as wait_mock):
+            await delivery.deliver(selection, report, self.folder, None, None, providers, lambda: None)
+
+        wait_mock.assert_awaited_once()
+        self.assertEqual(calls.count("download"), 2)
+        self.assertEqual(report["delivery_summary"]["verified_files"], 1)
+        inventory_md = (self.folder / "文献清单.md").read_text(encoding="utf-8")
+        self.assertIn(r"[CNKI Test Paper \[Review\]]", inventory_md)
+
+    async def test_wos_url_with_query_suffix_and_doi_normalization_in_delivery(self):
+        wos_url = "https://www.webofscience.com/wos/woscc/full-record/WOS:000123456789012?lang=en"
+        paper = dict(
+            title="WoS Suffix Paper", year=2025, source="Journal",
+            type_label="Article", authors=["Author"], item_type="journalArticle",
+            directions=["planning"], database_urls={"wos": wos_url},
+            doi="https://doi.org/10.5555/test.1", url=wos_url,
+        )
+        seen_calls = []
+        async def provider_call(name, action, params):
+            seen_calls.append((name, action, params))
+            return {"full_text_status": "authorized_pdf_unavailable"}
+
+        result = await delivery.download(paper, self.folder / "sources", provider_call, set())
+        self.assertEqual(result["status"], "full_text_unavailable")
+        wos_search_calls = [p for n, a, p in seen_calls if n == "wos" and a == "search"]
+        self.assertEqual(len(wos_search_calls), 1)
+        self.assertEqual(wos_search_calls[0]["query"], "WOS:000123456789012")
+        resolve_calls = [p for n, a, p in seen_calls if n == "wos" and a == "resolve_full_text"]
+        self.assertEqual(resolve_calls[0]["doi"], "10.5555/test.1")
+
+    async def test_workflow_fallback_without_parent_result_and_details_blocks_on_403(self):
+        plan = {
+            "details_limit": 2,
+            "queries": [
+                {"id": "primary", "parameters": {"query": "p"}},
+                {"id": "backup", "fallback_for": "primary", "parameters": {"query": "b"}},
+            ],
+        }
+        state = {"queries": {"primary": {"state": "failed"}}}
+        invocations = []
+        async def fake_invoke(client, ops, action, params):
+            invocations.append((action, params))
+            if action == "search":
+                return {"status": "ok", "papers": [
+                    {"title": "Paper A", "year": "2025", "url": "https://kns.cnki.net/kcms2/article/abstract?v=1"},
+                    {"title": "Paper B", "year": "2025", "url": "https://kns.cnki.net/kcms2/article/abstract?v=2"},
+                ]}
+            return {"status": "access_denied"}
+
+        with patch.object(workflow, "connect", connection), patch.object(workflow, "invoke", fake_invoke):
+            await workflow.search_provider("cnki", {"server": "test", "operations": {}},
+                                           None, None, plan, state, lambda: None)
+
+        detail_calls = [p for a, p in invocations if a == "details"]
+        self.assertEqual(len(detail_calls), 1)
+        self.assertEqual(state["details"]["https://kns.cnki.net/kcms2/article/abstract?v=1"]["state"], "blocked")
+
+    async def test_zotero_match_skips_standalone_notes_and_collection_paginates(self):
+        import zotero_delivery
+
+        class FakeClient:
+            def __init__(self):
+                self.calls = []
+
+            async def get(self, url, params=None):
+                self.calls.append((url, params))
+                resp = Mock()
+                resp.raise_for_status = Mock()
+                if url.endswith("/items/top"):
+                    resp.json.return_value = [
+                        {"key": "NOTE0001", "data": {"itemType": "note", "note": "<p>standalone</p>"}},
+                        {"key": "ITEM0001", "data": {
+                            "itemType": "journalArticle", "title": "Target Paper",
+                            "date": "2025", "creators": [{"lastName": "Smith"}], "collections": [],
+                        }},
+                    ]
+                elif url.endswith("/collections/top"):
+                    start = (params or {}).get("start", 0)
+                    if start == 0:
+                        resp.json.return_value = [
+                            {"key": f"COL{i:03}", "data": {"name": f"Col {i}"}} for i in range(100)
+                        ]
+                    else:
+                        resp.json.return_value = [{"key": "COL100", "data": {"name": "Target Collection"}}]
+                return resp
+
+        lib = zotero_delivery.LocalLibrary(FakeClient(), "srv")
+        rec = zotero_delivery.ArchiveRecord(
+            title="Target Paper", authors=["Smith"], year=2025,
+            source="Journal", url="https://example.org/p", item_type="journalArticle",
+        )
+        matches = await lib.match(rec)
+        self.assertEqual([m["key"] for m in matches], ["ITEM0001"])
+        col_key = await lib.collection("Target Collection")
+        self.assertEqual(col_key, "COL100")
+
+    def test_provider_discovers_antigravity_mcp_config_and_pdf_meta_chinese_colon(self):
+        import json
+        import os
+        import provider
+        from cnki.pdf_meta import _DOI_RE
+
+        match = _DOI_RE.search("DOI：10.13334/j.0258-8013.pcsee.240123。")
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "10.13334/j.0258-8013.pcsee.240123")
+
+        agy_dir = self.folder / "agy"
+        agy_dir.mkdir()
+        (agy_dir / "mcp_config.json").write_text(json.dumps({
+            "mcpServers": {
+                "cnki-local": {"command": "python", "args": ["server.py"], "env": {"PROFILE_DIR": "p"}}
+            }
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"ANTIGRAVITY_CONFIG_DIR": str(agy_dir), "CODEX_HOME": str(self.folder / "no-codex")}):
+            cfg, _ = provider.server_config("cnki-local", None, None)
+        self.assertEqual(cfg["command"], "python")
+        self.assertEqual(cfg["env"]["PROFILE_DIR"], "p")
+
+    async def test_wos_deliver_reused_pdf_does_not_fail_without_full_text_url(self):
+        import wos_delivery
+
+        record = {"title": "Sample Paper", "accession": "WOS:000000000000001",
+                  "url": "https://www.webofscience.com/wos/woscc/full-record/WOS:000000000000001"}
+        page = Mock(url=record["url"])
+        stem = wos_delivery.delivery_stem(record["title"], accession=record["accession"])
+        pdf_path = self.folder / (stem + ".pdf")
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((30, 50), "Sample Paper\nDOI: 10.1000/sample.1")
+            doc.save(pdf_path)
+
+        archive_mock = AsyncMock(return_value={"success": True})
+        with (patch.object(wos_delivery, "export_ris", AsyncMock(return_value="DO  - 10.1000/sample.1\n")),
+              patch("wos_archive.wos_archive", archive_mock)):
+            await wos_delivery.deliver(page, record, self.folder, full_text=True, collection="Test")
+        archive_mock.assert_awaited_once_with(
+            str(self.folder / (stem + ".ris")), str(pdf_path), record["url"], "Test"
+        )

@@ -1,6 +1,6 @@
 """Search WoS Core Collection using a dedicated Playwright browser profile."""
 from wos_delivery import deliver
-from cnki.foreground import bring_to_front
+from cnki.foreground import background_args, bring_to_front, minimize_window
 from cnki.quality import observed_order
 import asyncio
 from contextlib import asynccontextmanager
@@ -51,8 +51,15 @@ async def _browser_session():
             try:
                 context = await engine.chromium.launch_persistent_context(
                     str(PROFILE), channel=BROWSER_CHANNEL, headless=False, chromium_sandbox=True,
-                    locale="en-US", accept_downloads=True)
+                    locale="en-US", accept_downloads=True, args=background_args())
+                if context.pages:
+                    await minimize_window(context.pages[0])
             except BaseException:
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
                 await engine.stop()
                 raise
         state = {"keep_open": False, "resuming": resuming}
@@ -165,6 +172,8 @@ async def wait_for_search_form(page, session, login_wait):
                         "waited_seconds": login_wait, "window_foreground_confirmed": foreground}
             ready_until = loop.time() + 30
         elif await form.is_visible():
+            if login_until is not None or session.get("resuming"):
+                await minimize_window(page)
             return None
         elif location.path != "/wos/woscc/basic-search" and not requested_form:
             requested_form = True
@@ -206,9 +215,9 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
         rows.append({"rowBoolean": "AND", "rowField": "PY", "rowText": f"{first}-{last}"})
     async with _browser_session() as (context, session):
         page = context.pages[0] if context.pages else await context.new_page()
-        banner_close = page.locator("#onetrust-banner-sdk .onetrust-close-btn-handler")
-        await page.add_locator_handler(banner_close, lambda: banner_close.click())
         if not session["resuming"]:
+            banner_close = page.locator("#onetrust-banner-sdk .onetrust-close-btn-handler")
+            await page.add_locator_handler(banner_close, lambda: banner_close.click())
             response = await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=90000)
             if failure := response_failure(response):
                 return failure
@@ -251,7 +260,17 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
                 except BrowserTimeout:
                     pass
             if not await option.count():
-                return {"status": "index_unavailable", "requested_index": source_index}
+                visible_options = await group.get_by_role("checkbox").evaluate_all("""boxes => boxes.map(box => {
+                    const label = box.getAttribute('aria-label')
+                        || box.closest('label, mat-checkbox, .refine-item')?.innerText
+                        || box.parentElement?.innerText
+                        || box.textContent
+                        || '';
+                    return label.replace(/\\s+/g, ' ').trim();
+                }).filter(Boolean)""")
+                return {"status": "index_unavailable", "requested_index": source_index,
+                        "site_total_before_index": total, "query": rows,
+                        "visible_index_options": visible_options, "papers": []}
             facet = await option.aria_snapshot()
             expected = re.search(r",\s*([\d,]+)\s*\"", facet)
             old_url = page.url
@@ -287,7 +306,7 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
                                                   "citation_scope": "WOSCC"})
                     if len(papers) >= min(max_results, total):
                         break
-                if len(papers) >= min(max_results, total):
+                if not batch or len(papers) >= min(max_results, total):
                     break
                 await links.last.scroll_into_view_if_needed()
                 await page.mouse.wheel(0, 650)

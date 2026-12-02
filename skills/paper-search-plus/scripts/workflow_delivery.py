@@ -11,7 +11,10 @@ from urllib.parse import quote
 
 import pymupdf
 
-from provider import INTERACTIVE_WAIT, PAUSED, incomplete_sources, connect, finish_cnki_login, invoke, retry_after
+from provider import (
+    INTERACTIVE_WAIT, PAUSED, incomplete_sources, connect, finish_cnki_login,
+    invoke, retry_after, wait_for_cnki_verification,
+)
 from wos_delivery import delivery_stem, pdf_matches
 
 ARCHIVE_FIELDS = ("title", "authors", "year", "source", "url", "item_type", "doi", "abstract",
@@ -45,9 +48,13 @@ def text_file(path, content):
         temporary.unlink(missing_ok=True)
 
 
+def normalized_doi(value):
+    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (value or "").strip(), flags=re.I).casefold()
+
+
 def record_id(paper):
     title = re.sub(r"\W", "", paper["title"].casefold())
-    return (paper.get("doi") or "").casefold() or f"{title}:{paper['year']}"
+    return normalized_doi(paper.get("doi")) or f"{title}:{paper['year']}"
 
 
 def validate_database_evidence(papers, report):
@@ -63,9 +70,6 @@ def validate_database_evidence(papers, report):
 
     def normalized_title(value):
         return re.sub(r"\W", "", value.casefold())
-
-    def normalized_doi(value):
-        return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (value or "").strip().casefold())
 
     for paper in papers:
         links = [(provider, url) for provider, url in paper["database_urls"].items() if provider in providers]
@@ -186,6 +190,13 @@ def inventory(report, directory, summary=None):
                       ("Zotero 返回了单次授权。" if summary["authorization_storage"] == "single_use"
                        else "Zotero 等待写入授权。"))
             lines.extend([f"{reason} 续办时运行 `archive` 阶段，在 Zotero 中选择“始终允许”可复用授权。", ""])
+    for name, block in report.get("search", {}).items():
+        for query_id, entry in block.get("queries", {}).items():
+            if entry.get("state") in {"pending", "blocked", "failed"}:
+                status = entry.get("result", {}).get("status") or entry["state"]
+                reason = {"index_unavailable": "该次查询未能确认所选索引",
+                          "verification_required": "该来源等待人工验证"}.get(status, status)
+                lines.extend([f"- {name} 检索轮次 {query_id}：{reason}", ""])
     source_evidence = source_metadata(report)
     lines.extend(["## 逐篇对照", "", "| 题名与记录 | 方向 | 刊物与类型 | 权威性依据（已核实收录） | "
                   "前沿性线索（发表时间、研究内容） | 同库被引 | 全文 | Zotero |",
@@ -208,7 +219,8 @@ def inventory(report, directory, summary=None):
             archive_label = "条目和附件已回查" if archive_row.get("attachment_key") else "题录已回查"
             if archive_row.get("attachment_error"):
                 archive_label += "，附件待处理"
-        cells = [f"[{paper['title']}]({links[0][1]})" if links else paper["title"],
+        safe_title = paper["title"].replace("[", r"\[").replace("]", r"\]")
+        cells = [f"[{safe_title}]({links[0][1]})" if links else paper["title"],
                  "、".join(paper.get("directions", [])), f"{paper['source']} · {paper['type_label']}",
                  "、".join(indexes) or "未核实",
                  f"{paper.get('publication_date') or paper['year']} · {focus or '研究内容待核实'}",
@@ -268,7 +280,10 @@ def inventory(report, directory, summary=None):
         if paper.get("reason"):
             lines.append(f"- 入选依据　{paper['reason']}")
         if item.get("full_text", {}).get("status") == "verified" and (path := item["full_text"].get("path")):
-            lines.append(f"- 全文　[已核验原文]({quote(Path(path).resolve().relative_to(directory.resolve()).as_posix())})")
+            resolved = Path(path).resolve()
+            root = directory.resolve()
+            rel = resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else resolved.as_posix()
+            lines.append(f"- 全文　[已核验原文]({quote(rel)})")
         else:
             status = item.get("full_text", {}).get("status", "待办")
             lines.append(f"- 全文　{FULL_TEXT_STATUS.get(status, status)}")
@@ -291,7 +306,7 @@ def verified(path, paper, directory):
     try:
         path = Path(path).resolve()
         return (path.is_relative_to(directory) and path.is_file()
-                and pdf_matches(path.read_bytes(), paper["title"], paper.get("doi")))
+                and pdf_matches(path.read_bytes(), paper["title"], normalized_doi(paper.get("doi")) or None))
     except (OSError, pymupdf.FileDataError, RuntimeError, IndexError):
         return False
 
@@ -334,7 +349,7 @@ async def download(paper, source_dir, provider_call, paused):
     result = await attempt("wos", "reuse_zotero_full_text", {"record": record, "output_dir": str(source_dir)})
     if result:
         return result
-    public = {"title": paper["title"], "doi": paper.get("doi"), "output_dir": str(source_dir)}
+    public = {"title": paper["title"], "doi": normalized_doi(paper.get("doi")) or None, "output_dir": str(source_dir)}
     if paper.get("pdf_url"):
         public["publisher_url"] = paper["pdf_url"]
         result = await attempt("wos", "resolve_full_text", public)
@@ -351,7 +366,7 @@ async def download(paper, source_dir, provider_call, paused):
         else:
             cnki_status = {"status": "cnki_waiting_on_previous_record"}
     wos_status = None
-    if match := re.search(r"/full-record/(WOS:\d+)$", paper["database_urls"].get("wos", "")):
+    if match := re.search(r"/full-record/(WOS:\d+)(?:[/?#]|$)", paper["database_urls"].get("wos", "")):
         if "wos" not in paused:
             result = await attempt("wos", "search", {"query": match[1], "field": "UT", "max_results": 1,
                                                        "output_dir": str(source_dir), "full_text": True,
@@ -406,16 +421,31 @@ async def deliver(selection, report, directory, project, config_path, providers,
             raise ValueError(f"Invalid full text target for {direction}")
         targets[direction] = target
     old_selection = {record_id(paper): paper for paper in report.get("selection", {}).get("selected", [])}
+    old_by_title_year = {
+        (re.sub(r"\W", "", paper["title"].casefold()), paper["year"]): record_id(paper)
+        for paper in report.get("selection", {}).get("selected", [])
+    }
     # A previously promoted record remains selected on resume, even after the gap closes.
-    resumed = [p for p in reserves if record_id(p) in old_selection]
+    def _was_selected(paper):
+        key = (re.sub(r"\W", "", paper["title"].casefold()), paper["year"])
+        return record_id(paper) in old_selection or key in old_by_title_year
+    resumed = [p for p in reserves if _was_selected(p)]
     papers.extend(resumed)
-    reserves = [p for p in reserves if record_id(p) not in old_selection]
+    reserves = [p for p in reserves if not _was_selected(p)]
     selection["reserves"] = reserves.copy()
     report["selection"] = selection
     old_items = report.get("delivery", {})
-    if archive_only and any(record_id(p) not in old_items for p in papers):
+
+    def _previous_item(paper):
+        rid = record_id(paper)
+        if rid in old_items:
+            return old_items[rid]
+        prev_id = old_by_title_year.get((re.sub(r"\W", "", paper["title"].casefold()), paper["year"]))
+        return old_items.get(prev_id, {}) if prev_id else {}
+
+    if archive_only and any(not _previous_item(p) for p in papers):
         raise ValueError("归档续办只能使用已交付题录。请先交付新增论文。")
-    items = report["delivery"] = {record_id(paper): old_items.get(record_id(paper), {}) for paper in papers}
+    items = report["delivery"] = {record_id(paper): _previous_item(paper) for paper in papers}
     source_dir = directory / "sources"
 
     def checkpoint(final=False):
@@ -443,8 +473,10 @@ async def deliver(selection, report, directory, project, config_path, providers,
     async with AsyncExitStack() as stack:
         sessions = {}
         failures = {}
+        cnki_verification_offered = False
 
         async def provider_call(name, action, params):
+            nonlocal cnki_verification_offered
             spec = providers[name]
             if name not in sessions and name not in failures:
                 try:
@@ -453,7 +485,16 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     failures[name] = str(error)
             if name in failures:
                 return {"status": "provider_unavailable", "message": failures[name]}
-            return await invoke(sessions[name], spec["operations"], action, params)
+            result = await invoke(sessions[name], spec["operations"], action, params)
+            if name == "cnki" and action not in {"login", "resume_after_verification"}:
+                async def call_cnki(operation, payload):
+                    return await invoke(sessions[name], spec["operations"], operation, payload)
+                result = await finish_cnki_login(action, params, result, call_cnki)
+                if result.get("verification_window_opened") and not cnki_verification_offered:
+                    cnki_verification_offered = True
+                    if await wait_for_cnki_verification(result, call_cnki):
+                        result = await call_cnki(action, params)
+            return result
 
         previous_archive = report.get("zotero", {})
         archive = report["zotero"] = {"status": "disabled"} if selection.get("archive") is False else {}

@@ -19,6 +19,7 @@ from playwright.async_api import (
     Playwright,
 )
 from dotenv import load_dotenv
+from .foreground import background_page, background_args, minimize_window
 
 _ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_ROOT / ".env")
@@ -73,7 +74,7 @@ async def _launch_context() -> BrowserContext:
         try:
             return await _playwright.chromium.launch_persistent_context(
                 PROFILE_DIR, channel=channel, headless=False,
-                accept_downloads=True, locale="zh-CN",
+                accept_downloads=True, locale="zh-CN", args=background_args(),
             )
         except Exception as exc:
             if channel is None or "not found" not in str(exc).lower() and "doesn't exist" not in str(exc).lower():
@@ -101,6 +102,8 @@ async def get_context() -> BrowserContext:
         Path(PROFILE_DIR).mkdir(parents=True, exist_ok=True)
 
         _context = await _launch_context()
+        if _context.pages:
+            await minimize_window(_context.pages[0])
 
         # 恢复 Cookie
         if os.getenv("COOKIE_FILE"):
@@ -115,12 +118,20 @@ async def get_context() -> BrowserContext:
 async def close_context():
     """关闭浏览器（服务器退出时调用）。"""
     global _playwright, _context
-    if _context:
-        await _context.close()
-        _context = None
-    if _playwright:
-        await _playwright.stop()
-        _playwright = None
+    ctx, pw = _context, _playwright
+    _context = None
+    _playwright = None
+    try:
+        if ctx:
+            await ctx.close()
+    except Exception:
+        pass
+    finally:
+        if pw:
+            try:
+                await pw.stop()
+            except Exception:
+                pass
 
 
 # ─── Cookie 管理 ────────────────────────────────────────────
@@ -145,6 +156,8 @@ async def load_cookies(context: BrowserContext) -> int:
     try:
         with open(COOKIE_FILE, encoding="utf-8") as f:
             cookies = json.load(f)
+        existing = {(c["domain"], c["path"], c["name"]) for c in await context.cookies()}
+        cookies = [c for c in cookies if (c["domain"], c["path"], c["name"]) not in existing]
         if cookies:
             await context.add_cookies(cookies)
         return len(cookies)
@@ -165,9 +178,6 @@ _LOGGED_OUT_TEXTS = ["机构登录"]
 _CARSI_COOKIE_PREFIX = "_shibsession_"
 _SESSION_COOKIE_NAMES = ("Ecp_session", "SID_fsso", "TDC_itoken")
 _ORG_COOKIE_NAME = "last_org"          # 值为机构名，如「河南工业大学」
-
-_VERIFY_MARKERS = ("/verify/home", "captcha", "verify")
-
 
 async def _cookie_login_signals(ctx) -> dict:
     """从 Cookie 里提取机构登录信号（不访问页面，快）。"""
@@ -210,7 +220,8 @@ async def check_login_status() -> dict:
     sig = await _cookie_login_signals(ctx)
     org = sig["org"]
 
-    page = await ctx.new_page()
+    page = await background_page(ctx)
+    verification = False
     try:
         goto_err = ""
         try:
@@ -218,18 +229,14 @@ async def check_login_status() -> dict:
                             wait_until="domcontentloaded", timeout=25_000)
         except Exception as e:  # noqa: BLE001
             goto_err = f"{type(e).__name__}: {e}"
-        await asyncio.sleep(2.0)
+        from .verification import pause_if_active, verification_result, verification_url
+        if not verification_url(page.url or ""):
+            await asyncio.sleep(2.0)
 
-        try:
-            cur = page.url or ""
-        except Exception:
-            cur = ""
-        from .verification import active
-        if not goto_err and await active(page):
-            return {
-                "logged_in": False, "captcha": True, "org": org,
-                "detail": "被 CNKI 人机验证拦截（302 → /verify/home），请先人工过验证",
-            }
+        verification = await pause_if_active(page)
+        if verification:
+            result = verification_result()
+            return {**result, "org": org, "detail": result["message"]}
 
         try:
             body = await page.evaluate("document.body.innerText") or ""
@@ -260,7 +267,8 @@ async def check_login_status() -> dict:
         return {"logged_in": True, "captcha": False, "org": org,
                 "detail": "页面无「机构登录」入口，已机构登录"}
     finally:
-        try:
-            await page.close()
-        except Exception:
-            pass
+        if not verification and not page.is_closed():
+            try:
+                await page.close()
+            except Exception:
+                pass

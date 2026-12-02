@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-from provider import INTERACTIVE_WAIT, PAUSED, SKILL, connect, finish_cnki_login, incomplete_sources, invoke, retry_after, write_report
+from provider import INTERACTIVE_WAIT, PAUSED, SKILL, connect, finish_cnki_login, incomplete_sources, invoke, retry_after, wait_for_cnki_verification, write_report
 
 SUCCESS = {"ok", "partial", "zero_hits"}
 
@@ -29,12 +29,19 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
     details = state.setdefault("details", {})
     state.pop("error", None)
     async with connect(spec["server"], project, config_path) as client:
+        verification_offered = False
+
         async def run(action, params):
+            nonlocal verification_offered
             result = await invoke(client, registry, action, params)
             if name == "cnki":
                 async def call_cnki(operation, payload):
                     return await invoke(client, registry, operation, payload)
                 result = await finish_cnki_login(action, params, result, call_cnki)
+                if result.get("verification_window_opened") and not verification_offered:
+                    verification_offered = True
+                    if await wait_for_cnki_verification(result, call_cnki):
+                        result = await call_cnki(action, params)
             return result
 
         if not retry_blocked and any(q.get("state") == "blocked" for q in query_states.values()):
@@ -50,7 +57,8 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
             if prior.get("retry_at") and datetime.now(timezone.utc) < datetime.fromisoformat(prior["retry_at"]):
                 return
             if parent := query.get("fallback_for"):
-                original = query_states[parent]["result"]
+                parent_entry = query_states.get(parent) or {}
+                original = parent_entry.get("result") or {"status": parent_entry.get("state")}
                 if not needs_supplement(original, query.get("minimum_candidates", 3)):
                     query_states[query_id] = {"state": "skipped", "reason": "primary_yield_sufficient"}
                     save()
@@ -76,6 +84,8 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
 
         if name != "cnki" or not plan.get("details_limit"):
             return
+        if not retry_blocked and any(d.get("state") == "blocked" for d in details.values()):
+            return
         distinct = {}
         for entry in query_states.values():
             for paper in entry.get("result", {}).get("papers", []):
@@ -93,13 +103,14 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
                 return
             result = await run("details", {"detail_url": url, "captcha_wait": INTERACTIVE_WAIT})
             status = result.get("status")
-            phase = "pending" if status in PAUSED else "complete" if status == "ok" else "failed"
+            phase = ("pending" if status in PAUSED else "complete" if status == "ok"
+                     else "blocked" if status == "access_denied" else "failed")
             date = re.search(r"\b(?:19|20)\d{2}\b", result.get("date") or "")
             details[url] = {"state": phase, "result": result, "retry_at": retry_after(result),
                             "listed_year": listed_year, "publication_year": int(date[0]) if date else None,
                             "year_conflict": bool(listed_year and date and str(listed_year) != date[0])}
             save()
-            if phase == "pending":
+            if phase in {"pending", "blocked"}:
                 return
 
 

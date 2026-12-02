@@ -49,35 +49,49 @@ def retry_after(result):
         return None
 
 
+def _load_servers(path: Path) -> dict:
+    with path.open(encoding="utf-8-sig") as stream:
+        if path.suffix.casefold() == ".json":
+            return json.load(stream).get("mcpServers", {})
+        return tomllib.loads(stream.read()).get("mcp_servers", {})
+
+
 def server_config(server: str, project: Path | None, config_path: Path | None = None):
     if config_path:
         path = config_path.resolve()
-        with path.open(encoding="utf-8-sig") as stream:
-            if path.suffix.casefold() == ".json":
-                servers = json.load(stream).get("mcpServers", {})
-            else:
-                servers = tomllib.loads(stream.read()).get("mcp_servers", {})
+        servers = _load_servers(path)
         if server not in servers:
             raise ValueError(f"MCP service {server} is not configured in {path.name}")
         return servers[server], path.parent
-    codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
-    candidates = [(codex_root / "config.toml", Path.cwd())]
+    candidates: list[tuple[Path, Path]] = []
     if project is not None:
         project = project.resolve()
-        candidates.insert(0, (project / ".codex/config.toml", project))
+        candidates.extend([
+            (project / ".codex/config.toml", project),
+            (project / ".mcp.json", project),
+        ])
     elif SKILL.parents[1].name == ".agents":
         # A portable installation can still ship its configuration with the project.
         project_root = SKILL.parents[2]
-        candidates.append((project_root / ".codex/config.toml", project_root))
-    for config_path, launch_root in candidates:
-        if not config_path.is_file():
+        candidates.extend([
+            (project_root / ".codex/config.toml", project_root),
+            (project_root / ".mcp.json", project_root),
+        ])
+    codex_env = os.environ.get("CODEX_HOME")
+    if codex_env:
+        candidates.append((Path(codex_env).resolve() / "config.toml", Path.cwd()))
+    antigravity_root = Path(os.environ.get("ANTIGRAVITY_CONFIG_DIR") or Path.home() / ".gemini" / "config").resolve()
+    candidates.append((antigravity_root / "mcp_config.json", Path.cwd()))
+    default_codex = (Path.home() / ".codex" / "config.toml").resolve()
+    if not codex_env or default_codex != (Path(codex_env).resolve() / "config.toml"):
+        candidates.append((default_codex, Path.cwd()))
+    for candidate_path, launch_root in candidates:
+        if not candidate_path.is_file():
             continue
-        with config_path.open(encoding="utf-8-sig") as stream:
-            settings = tomllib.loads(stream.read())
-        config = settings.get("mcp_servers", {}).get(server)
+        config = _load_servers(candidate_path).get(server)
         if config is not None:
             return config, launch_root
-    raise ValueError(f"MCP service {server} is not configured in Codex")
+    raise ValueError(f"MCP service {server} is not configured in Antigravity or Codex")
 
 
 @asynccontextmanager
@@ -92,7 +106,7 @@ async def connect(server, project, config_path=None):
     env.update(config.get("env", {}))
     params = StdioServerParameters(command=config["command"], args=config.get("args", []),
                                    env=env, cwd=str(launch_root / config.get("cwd", ".")))
-    timeout = timedelta(seconds=config.get("tool_timeout_sec", 300))
+    timeout = timedelta(seconds=config.get("tool_timeout_sec", 600))
     async with stdio_client(params) as streams, ClientSession(*streams, read_timeout_seconds=timeout) as client:
         await client.initialize()
         yield client
@@ -124,10 +138,27 @@ async def invoke(client, operations, action, payload):
     return {"status": "unexpected_tool_response"}
 
 
+async def wait_for_cnki_verification(result, call_cnki):
+    """Keep this CLI client and its browser alive for one manual interaction."""
+    if not result.get("verification_window_opened"):
+        return False
+    print("知网等待原窗口人工验证。再次跳回验证页会停止。", file=sys.stderr, flush=True)
+    for _ in range(INTERACTIVE_WAIT):
+        await asyncio.sleep(1)
+        state = await call_cnki("resume_after_verification", {"continue_once": True})
+        if state.get("status") == "resumed":
+            return True
+        if state.get("status") != "verification_required":
+            break
+    return False
+
+
 async def finish_cnki_login(action, payload, result, call_cnki):
     if result.get("status") != "login_required":
         return result
     login = await call_cnki("login", {"wait_seconds": INTERACTIVE_WAIT})
+    if login.get("status") == "verification_required":
+        return login
     if login.get("session_detected"):
         result = await call_cnki(action, payload)
         if result.get("status") != "login_required":

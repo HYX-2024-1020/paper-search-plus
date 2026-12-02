@@ -36,6 +36,8 @@ Linux 可能需要按 Playwright 的提示安装系统依赖。MCP 运行时使�
 
 ## 接入 Agent
 
+**Antigravity** 用同一个虚拟环境的 Python 执行 `-X utf8 scripts/mcp_config.py --format json`，将生成的 `mcpServers` 条目合并到全局配置 `~/.gemini/config/mcp_config.json`（保留既有服务条目，并可按需在各服务的 `env` 中追加 `PROFILE_DIR`、`WOS_LOGIN_URL` 等环境变量）。将整个 [skills/paper-search-plus](skills/paper-search-plus) 目录复制到 `~/.gemini/config/skills/paper-search-plus/`（或目标工作区的 `.agents/skills/paper-search-plus/`）。重新加载 MCP 后即可直接调用。
+
 **Codex** 将上一步生成的两个 `[mcp_servers.*]` 段合并到用户级 `config.toml`。默认位置为 `~/.codex/config.toml`，设置了 `CODEX_HOME` 时使用该目录。已有同名服务时更新对应段。将整个 [skills/paper-search-plus](skills/paper-search-plus) 目录复制到用户技能目录 `~/.codex/skills/`，也可以放在目标工作区的 `.agents/skills/`。重新启动宿主或开启新会话，调用 `$paper-search-plus`。
 
 **其他 Agent** 用同一个虚拟环境的 Python 执行 `-X utf8 scripts/mcp_config.py --format json`，将生成的 `mcpServers` 条目合并到宿主的 stdio MCP 配置。把整个 Skill 目录安装到宿主的技能目录。只支持 MCP 的客户端也可直接调用两个服务器的工具，工作流说明见 [SKILL.md](skills/paper-search-plus/SKILL.md)。
@@ -50,7 +52,7 @@ Linux 可能需要按 Playwright 的提示安装系统依赖。MCP 运行时使�
 
 ## 验证安装
 
-在已配置 Codex 的环境中，用虚拟环境的 Python 从仓库根目录执行以下两个命令。把开头的 `python` 换成上述虚拟环境解释器路径，或先激活虚拟环境。这两个检查会启动 MCP 服务并验证工具及参数注册。
+在已配置 Antigravity（`~/.gemini/config/mcp_config.json`）或 Codex（`~/.codex/config.toml`）的环境中，用虚拟环境的 Python 从仓库根目录执行以下两个命令（也可用 `--mcp-config` 显式指定 JSON 或 TOML 配置文件）。把开头的 `python` 换成上述虚拟环境解释器路径，或先激活虚拟环境。这两个检查会启动 MCP 服务并验证工具及参数注册。
 
 ```sh
 python -X utf8 skills/paper-search-plus/scripts/provider.py cnki check

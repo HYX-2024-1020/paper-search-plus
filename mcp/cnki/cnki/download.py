@@ -4,7 +4,7 @@ download.py — CNKI 论文 PDF / CAJ 下载
 策略：
 1. 打开论文详情页
 2. 检测页面是否有验证码（下载前 + 点击后）
-3. 若有验证码且 captcha_wait > 0：在浏览器中等待用户手动完成，超时后跳过
+3. 若触发验证：保留页面并暂停知网请求，等待明确恢复
 4. 点击 PDF 或 CAJ 下载按钮，监听下载事件
 5. 将文件保存到 PDF_DIR
 
@@ -19,8 +19,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Optional, Dict, Tuple
 
+from .foreground import background_page
 from .browser import get_context
-from .verification import DEFAULT_WAIT, active as _detect_captcha, guard_operation, wait_until_clear
+from .verification import (
+    DEFAULT_WAIT, active as _detect_captcha, guard_operation,
+    pause_for_verification, pause_if_active, verification_result, verification_url,
+)
 
 PDF_DIR = os.getenv("PDF_DIR", str(Path(__file__).resolve().parent.parent / "downloads"))
 
@@ -65,7 +69,8 @@ async def _find_download_btn(page) -> Tuple[Optional[object], str]:
 
 # ─── 核心下载（单次尝试） ────────────────────────────────────
 
-async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: int, captcha_wait: int = DEFAULT_WAIT, output_dir=None) -> Dict:
+async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: int,
+                       output_dir=None, already_loaded: bool = False) -> Dict:
     """
     在已打开的 page 上完成一次完整的下载尝试（导航→找按钮→点击→等待下载事件）。
     不关闭 page（由调用方管理）。
@@ -76,20 +81,30 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
     if not detail_url.startswith("http"):
         detail_url = f"https://kns.cnki.net{detail_url}"
 
-    response = await page.goto(detail_url, wait_until="domcontentloaded", timeout=30_000)
-    await page.wait_for_timeout(3000)
+    response = None
+    if not already_loaded:
+        response = await page.goto(detail_url, wait_until="domcontentloaded", timeout=30_000)
 
     if response and response.status == 429:
         return {"success": False, "status": "rate_limited",
                 "retry_after": response.headers.get("retry-after"), "file_path": ""}
     if response and response.status == 401:
         return {"success": False, "status": "login_required", "file_path": ""}
+    if not already_loaded and not verification_url(page.url or ""):
+        loop = asyncio.get_running_loop()
+        settle_until = loop.time() + 3.0
+        while loop.time() < settle_until:
+            if await _detect_captcha(page):
+                break
+            btn_ready, _ = await _find_download_btn(page)
+            if btn_ready is not None:
+                break
+            await asyncio.sleep(0.25)
     # 导航后先检测验证码
-    if await _detect_captcha(page) and not await wait_until_clear(page, captcha_wait):
+    if await pause_if_active(page):
         return {
-            "success": False, "captcha": True,
-            "file_path": "", "file_name": "", "format": "",
-            "verification_required": True, "status": "verification_required", "message": "请完成浏览器验证后重试此篇。",
+            **verification_result(),
+            "file_name": "", "format": "",
         }
 
     if (response and response.status == 403) or urlsplit(page.url).path.rstrip("/").endswith("/403"):
@@ -142,14 +157,11 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
                 except Exception:
                     continue
                 if challenge:
-                    began = loop.time()
-                    cleared = await wait_until_clear(tab, captcha_wait)
-                    if not cleared and not completed.done():
-                        pending_tab = tab
-                        return {"success": False, "captcha": True, "verification_required": True,
-                                "status": "verification_required", "_verification_tab": tab,
-                                "file_path": "", "message": "请完成浏览器验证后重试此篇。"}
-                    deadline += loop.time() - began
+                    await pause_for_verification(tab)
+                    pending_tab = tab
+                    return {"success": False, "captcha": True, "verification_required": True,
+                            "status": "verification_required", "_verification_tab": tab,
+                            "file_path": "", "message": "知网访问已暂停，明确恢复后可重试此篇。"}
             remaining = deadline - loop.time()
             if remaining <= 0 and not completed.done():
                 raise TimeoutError("未收到浏览器下载事件")
@@ -187,9 +199,8 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
     except Exception:
         pass
     if is_captcha:
-        await wait_until_clear(page, 0)
-        return {"success": False, "captcha": True, "verification_required": True,
-                "status": "verification_required", "file_path": ""}
+        await pause_for_verification(page)
+        return verification_result()
     return {
         "success": False, "captcha": is_captcha,
         "file_path": "", "file_name": "", "format": fmt,
@@ -216,14 +227,13 @@ async def download_paper(
     验证码处理策略：
     - 若下载过程中（导航后或点击按钮后）检测到人机验证，
       自动暂停并在控制台提示用户在浏览器窗口中手动完成验证。
-    - 验证通过后先等待当前页面的下载事件。仍有验证则保留标签页，暂停后续请求。
-    - captcha_wait=0 可关闭等待，直接返回失败。
+    - 保留验证标签页并暂停当前知网配置的后续请求。
 
     Args:
         detail_url:   论文详情页 URL
         title:        论文标题（用于文件命名）
         timeout_ms:   下载等待超时（毫秒）
-        captcha_wait: 验证码等待上限（秒），0 = 不等待直接跳过
+        captcha_wait: 兼容旧调用保留。检测到验证时立即暂停
 
     Returns:
         {
@@ -237,25 +247,32 @@ async def download_paper(
     """
     ctx = await get_context()
     pending = _pending_downloads.pop(detail_url, None)
+    reused_page = None
     if pending is not None and not pending.is_closed() and pending.context is ctx:
-        if await _detect_captcha(pending) and not await wait_until_clear(pending, captcha_wait):
+        if await pause_if_active(pending):
             _pending_downloads[detail_url] = pending
-            return {"success": False, "captcha": True, "verification_required": True,
-                    "status": "verification_required", "file_path": ""}
-        await pending.close()
-    page = await ctx.new_page()
+            return verification_result()
+        btn_ready, _ = await _find_download_btn(pending)
+        if btn_ready is not None:
+            reused_page = pending
+        else:
+            try:
+                await pending.close()
+            except Exception:
+                pass
+    page = reused_page or await background_page(ctx)
     try:
-        result = await _do_download(page, detail_url, title, timeout_ms, captcha_wait, output_dir)
+        result = await _do_download(page, detail_url, title, timeout_ms, output_dir,
+                                    already_loaded=reused_page is not None)
         if result.get("verification_required"):
             _pending_downloads[detail_url] = result.pop("_verification_tab", page)
         return result
 
     except Exception as e:
         if not page.is_closed() and await _detect_captcha(page):
-            await wait_until_clear(page, 0)
+            await pause_for_verification(page)
             _pending_downloads[detail_url] = page
-            return {"success": False, "captcha": True, "verification_required": True,
-                    "status": "verification_required", "file_path": ""}
+            return verification_result()
         return {
             "success": False, "captcha": False,
             "file_path": "", "file_name": "", "format": "",
@@ -287,7 +304,7 @@ async def batch_download(
         timeout_ms:   每篇下载超时（毫秒）
         min_delay:    两篇之间最小间隔秒数（默认 6 秒）
         max_delay:    两篇之间最大间隔秒数（默认 12 秒）
-        captcha_wait: 检测到验证码时最长等待秒数（默认 120 秒，0 = 跳过）
+        captcha_wait: 兼容旧调用保留。检测到验证时立即暂停
 
     Returns:
         {"success_count": int, "fail_count": int, "captcha_count": int, "results": [...]}

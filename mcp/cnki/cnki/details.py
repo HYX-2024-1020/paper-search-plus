@@ -1,11 +1,17 @@
 """Open one CNKI publication record and return the available evidence."""
 from urllib.parse import urlsplit
-from playwright.async_api import TimeoutError as BrowserTimeout
+from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
+from .foreground import background_page
 from .browser import get_context
-from .verification import DEFAULT_WAIT, active, guard_operation, wait_until_clear
+from .verification import DEFAULT_WAIT, guard_operation, pause_if_active, verification_result, verification_url
 
 _pending = {}
+
+
+def _is_detail_page_url(url: str) -> bool:
+    path = urlsplit(url).path.lower()
+    return any(part in path for part in ("/kcms", "/article/", "/detail"))
 
 
 @guard_operation
@@ -19,17 +25,20 @@ async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
         page = None
     response = None
     if page is None:
-        page = await context.new_page()
+        page = await background_page(context)
     try:
-        if page.url == "about:blank":
+        need_nav = page.url == "about:blank" or (
+            not verification_url(page.url) and not _is_detail_page_url(page.url)
+        )
+        if need_nav:
             response = await page.goto(detail_url, wait_until="domcontentloaded", timeout=25000)
         if response and response.status == 429:
             return {"status": "rate_limited", "retry_after": response.headers.get("retry-after")}
         if response and response.status == 401:
             return {"status": "login_required"}
-        if await active(page) and not await wait_until_clear(page, captcha_wait):
+        if await pause_if_active(page):
             _pending[detail_url] = page
-            return {"status": "verification_required", "verification_required": True}
+            return verification_result()
         if (response and response.status == 403) or urlsplit(page.url).path.rstrip("/").endswith("/403"):
             return {"status": "access_denied"}
         try:
@@ -38,9 +47,9 @@ async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
             )].some(el => el.textContent.trim().length > 0)""", timeout=5500)
         except BrowserTimeout:
             pass
-        if await active(page) and not await wait_until_clear(page, captcha_wait):
+        if await pause_if_active(page):
             _pending[detail_url] = page
-            return {"status": "verification_required", "verification_required": True}
+            return verification_result()
         result = await page.evaluate(r"""() => {
             const meta = name => document.querySelector('meta[name="' + name + '" i]')?.content?.trim() || null;
             const text = selectors => document.querySelector(selectors)?.textContent?.trim() || null;
@@ -72,6 +81,14 @@ async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
         elif result["institution"]:
             result["document_type"] = "thesis"
         return {"status": "ok", "url": detail_url, **result}
+    except BrowserError:
+        if not page.is_closed() and await pause_if_active(page):
+            _pending[detail_url] = page
+            return verification_result()
+        raise
     finally:
         if _pending.get(detail_url) is not page and not page.is_closed():
-            await page.close()
+            try:
+                await page.close()
+            except Exception:
+                pass

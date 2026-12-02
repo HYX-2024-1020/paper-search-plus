@@ -22,9 +22,9 @@ except ImportError:
     _FITZ_OK = False
 
 
-# DOI 正则：支持 "doi: 10.xxxx/...", "DOI:", "https://doi.org/..." 等写法
+# DOI 正则：支持 "doi: 10.xxxx/...", "DOI：", "https://doi.org/..." 等写法
 _DOI_RE = re.compile(
-    r'(?:doi|DOI|https?://doi\.org/)[\s:]*'
+    r'(?:doi|DOI|https?://doi\.org/)[\s:：]*'
     r'(10\.\d{4,}/[^\s,;。，；\]）)\n]+)',
     re.IGNORECASE,
 )

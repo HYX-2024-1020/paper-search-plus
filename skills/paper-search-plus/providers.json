@@ -46,6 +46,10 @@
         "tool": "cnki_login_status",
         "parameters": []
       },
+      "resume_after_verification": {
+        "tool": "cnki_resume_after_verification",
+        "parameters": ["continue_once"]
+      },
       "login": {
         "tool": "cnki_open_login_page",
         "parameters": [
