@@ -15,7 +15,7 @@ SKILL = Path(__file__).resolve().parents[1]
 INTERACTIVE_WAIT = 30
 PAUSED = {"verification_required", "search_interrupted_by_verification",
           "institutional_login_pending", "cnki_login_pending", "rate_limited",
-          "zotero_authorization_required"}
+          "zotero_authorization_required", "profile_in_use"}
 
 
 def incomplete_sources(report):
@@ -140,7 +140,9 @@ async def invoke(client, operations, action, payload):
 
 async def wait_for_cnki_verification(result, call_cnki):
     """Keep this CLI client and its browser alive for one manual interaction."""
-    if not result.get("verification_window_opened"):
+    if (not result.get("verification_window_opened")
+            or result.get("already_paused")
+            or result.get("verification_waited")):
         return False
     print("知网等待原窗口人工验证。再次跳回验证页会停止。", file=sys.stderr, flush=True)
     for _ in range(INTERACTIVE_WAIT):

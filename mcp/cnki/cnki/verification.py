@@ -1,8 +1,10 @@
 """Observe CNKI's human verification in the visible browser."""
 import asyncio
 from functools import wraps
+import inspect
 from pathlib import Path
 import re
+import sys
 from urllib.parse import urlsplit
 
 from playwright.async_api import Error as BrowserError
@@ -25,6 +27,11 @@ _SELECTOR = ", ".join(f"{s}:visible" for s in (
 _PROMPTS = ("请拖动滑块", "请完成安全验证", "滑动完成拼图", "拖动下方拼图完成验证", "请输入验证码")
 
 
+def is_busy_or_waiting() -> bool:
+    """Return True while a CNKI operation is running or a live verification tab awaits manual input."""
+    return _operation_lock.locked() or (_pending_page is not None and not _pending_page.is_closed())
+
+
 def _detach_listener(page=None):
     global _pending_listener
     target = page or _pending_page
@@ -36,27 +43,138 @@ def _detach_listener(page=None):
     _pending_listener = None
 
 
-def verification_result(message: str | None = None):
-    return {"success": False, "status": "verification_required",
-            "verification_required": True, "captcha": True, "papers": [], "file_path": "",
-            "logged_in": False,
-            "message": message or "知网访问已暂停。请勿连续提交验证，待可正常访问后明确恢复此配置。"}
+def verification_result(
+    message: str | None = None,
+    *,
+    already_paused: bool = False,
+    verification_window_opened: bool | None = None,
+    verification_waited: bool = False,
+    waited_seconds: int = 0,
+):
+    payload = {
+        "success": False,
+        "status": "verification_required",
+        "verification_required": True,
+        "captcha": True,
+        "papers": [],
+        "file_path": "",
+        "logged_in": False,
+        "already_paused": already_paused,
+        "verification_waited": verification_waited,
+        "message": message or "知网访问已暂停。请勿连续提交验证，待可正常访问后明确恢复此配置。",
+    }
+    if verification_window_opened is not None:
+        payload["verification_window_opened"] = verification_window_opened
+    if verification_waited:
+        payload["waited_seconds"] = waited_seconds
+    return payload
+
+
+def _resolve_wait_seconds(operation, args, kwargs) -> int:
+    try:
+        bound = inspect.signature(operation).bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        for key in ("captcha_wait", "wait_seconds"):
+            if key in bound.arguments:
+                value = bound.arguments[key]
+                return max(0, int(value)) if value is not None else 0
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_WAIT
+
+
+async def _wait_for_manual_verification(wait_seconds: int) -> tuple[bool, int, str]:
+    """Passively observe an already-opened verification tab for one manual interaction without refreshing."""
+    global _pending_page, _silent_after_resume
+    print(f"知网等待原窗口人工验证（最多 {wait_seconds} 秒）。再次跳回验证页会停止。", file=sys.stderr, flush=True)
+    waited = 0
+    for second in range(1, wait_seconds + 1):
+        await asyncio.sleep(1)
+        waited = second
+        if _pending_page is None or _pending_page.is_closed():
+            return False, waited, "verification_page_closed"
+        if await active(_pending_page):
+            continue
+        if asyncio.get_running_loop().time() - _last_navigation < 4:
+            continue
+        await minimize_window(_pending_page)
+        _detach_listener(_pending_page)
+        _silent_after_resume = True
+        _pause_file.unlink(missing_ok=True)
+        _pending_page = None
+        return True, waited, "resumed"
+    return False, waited, "verification_required"
 
 
 def guard_operation(operation):
     @wraps(operation)
     async def guarded(*args, **kwargs):
         global _silent_after_resume
+        from .browser import ProfileInUseError, cancel_idle_close, schedule_idle_close
+
+        cancel_idle_close()
         async with _operation_lock:
             if _pause_file.exists():
-                return verification_result()
-            result = await operation(*args, **kwargs)
+                return verification_result(
+                    "知网此前已因安全验证暂停。请确认可正常访问后，明确要求恢复再继续。",
+                    already_paused=True,
+                    verification_window_opened=False,
+                )
+            try:
+                result = await operation(*args, **kwargs)
+            except ProfileInUseError as error:
+                return {
+                    "success": False,
+                    "status": "profile_in_use",
+                    "verification_required": False,
+                    "papers": [],
+                    "file_path": "",
+                    "logged_in": False,
+                    "message": str(error),
+                }
             if isinstance(result, dict):
                 if result.get("verification_required"):
-                    if _pending_page is not None:
-                        result["verification_window_opened"] = not _pending_page.is_closed()
+                    window_open = _pending_page is not None and not _pending_page.is_closed()
+                    result["verification_window_opened"] = window_open
+                    result["already_paused"] = False
+                    wait_seconds = _resolve_wait_seconds(operation, args, kwargs)
+                    if window_open and not _silent_after_resume and wait_seconds > 0:
+                        resumed, waited, state = await _wait_for_manual_verification(wait_seconds)
+                        if resumed:
+                            try:
+                                result = await operation(*args, **kwargs)
+                            except ProfileInUseError as error:
+                                return {
+                                    "success": False,
+                                    "status": "profile_in_use",
+                                    "verification_required": False,
+                                    "papers": [],
+                                    "file_path": "",
+                                    "logged_in": False,
+                                    "message": str(error),
+                                }
+                            if isinstance(result, dict):
+                                if result.get("verification_required"):
+                                    result["verification_window_opened"] = (
+                                        _pending_page is not None and not _pending_page.is_closed()
+                                    )
+                                    result["already_paused"] = False
+                                    result["verification_waited"] = True
+                                    result["waited_seconds"] = waited
+                                else:
+                                    _silent_after_resume = False
+                        else:
+                            result["verification_waited"] = True
+                            result["waited_seconds"] = waited
+                            result["verification_window_opened"] = (
+                                _pending_page is not None and not _pending_page.is_closed()
+                            )
+                            if state == "verification_page_closed":
+                                result["message"] = "验证页已关闭或再次跳回验证，知网仍暂停。需要再次尝试时请明确恢复。"
                 else:
                     _silent_after_resume = False
+            if not (_pending_page is not None and not _pending_page.is_closed()):
+                schedule_idle_close()
             return result
 
     return guarded
@@ -64,24 +182,36 @@ def guard_operation(operation):
 
 async def resume_after_verification(continue_once=False):
     global _pending_page, _silent_after_resume
+    from .browser import schedule_idle_close
+
     async with _operation_lock:
         if not _pause_file.exists():
+            schedule_idle_close()
             return {"status": "not_paused"}
         if _pending_page is not None and not _pending_page.is_closed():
             if await active(_pending_page):
-                return verification_result()
+                return verification_result(already_paused=True, verification_window_opened=True)
             # A successful slider may briefly redirect to the form and then back.
             if asyncio.get_running_loop().time() - _last_navigation < 4:
-                return verification_result("验证页刚完成跳转，正在确认页面稳定，请数秒后再试。")
+                return verification_result(
+                    "验证页刚完成跳转，正在确认页面稳定，请数秒后再试。",
+                    already_paused=True,
+                    verification_window_opened=True,
+                )
         if continue_once and (_pending_page is None or _pending_page.is_closed()):
-            return {**verification_result(), "status": "verification_page_closed",
-                    "message": "验证页已关闭，知网仍暂停。需要再次尝试时请明确恢复。"}
+            return {
+                **verification_result(already_paused=True, verification_window_opened=False),
+                "status": "verification_page_closed",
+                "message": "验证页已关闭，知网仍暂停。需要再次尝试时请明确恢复。",
+            }
         if _pending_page is not None and not _pending_page.is_closed():
             await minimize_window(_pending_page)
         _detach_listener(_pending_page)
         _silent_after_resume = continue_once
         _pause_file.unlink(missing_ok=True)
         _pending_page = None
+        if not continue_once:
+            schedule_idle_close(5.0)
         return {"status": "resumed"}
 
 

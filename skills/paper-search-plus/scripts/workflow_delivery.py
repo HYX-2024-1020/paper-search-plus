@@ -6,6 +6,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import sys
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
@@ -28,6 +29,12 @@ FULL_TEXT_STATUS = {
     "institutional_login_pending": "等待机构登录",
     "cnki_login_pending": "等待知网机构登录",
     "rate_limited": "站点限流，待续办",
+    "profile_in_use": "浏览器配置正被占用，待续办",
+}
+ACCESS_CLASSIFICATION_LABELS = {
+    "paywall_or_no_access": "出版商付费墙或无订阅权限",
+    "oa_unresolved": "检测到开放获取但暂未解析直链",
+    "bot_challenge_blocked": "出版商站点触发人机校验已停止",
 }
 
 
@@ -166,9 +173,13 @@ def delivery_summary(report):
                     seen.add(row["title"].casefold())
                     candidates.append({"direction": query["direction"], "database": name,
                                        "title": row["title"], "url": row["url"]})
-    complete = not missing and not gaps and not pending_sources and (not enabled or
-               (archive.get("status") == "ok" and archived == len(papers) and attached == full))
-    return {"status": "complete" if complete else "partial", "selected": len(papers), "verified_files": full,
+    archive_ok = not enabled or (
+        archive.get("status") == "ok" and archived == len(papers) and attached == full
+    )
+    targets_met = not gaps and not pending_sources and archive_ok
+    complete = not missing and targets_met
+    return {"status": "complete" if complete else "partial", "targets_met": targets_met,
+            "selected": len(papers), "verified_files": full,
             "archived": archived, "attachments": attached, "archive_requested": enabled,
             "archive_status": archive.get("status", "pending"), "authorization_storage": archive.get("authorization_storage"),
             "pending_sources": pending_sources,
@@ -176,11 +187,21 @@ def delivery_summary(report):
             "missing_full_text": [{"title": p["title"], "directions": p.get("directions", [])} for p in missing]}
 
 
+def _access_classification(full_text_entry: dict) -> str | None:
+    for attempt in reversed(full_text_entry.get("attempts") or []):
+        if cls := attempt.get("access_classification"):
+            return cls
+    return None
+
+
 def inventory(report, directory, summary=None):
     selection, items = report["selection"], report["delivery"]
     lines = [f"# {selection['topic']}", "", selection["question"], "", selection["criteria"], ""]
     summary = summary or delivery_summary(report)
-    phase = {"complete": "已完成", "partial": "部分交付", "in_progress": "交付中"}[summary["status"]]
+    if summary["status"] == "partial" and summary.get("targets_met") and summary.get("missing_full_text"):
+        phase = "目标已达成（保留暂缺全文题录）"
+    else:
+        phase = {"complete": "已完成", "partial": "部分交付", "in_progress": "交付中"}[summary["status"]]
     lines.extend([f"**{phase}**　入选 {summary['selected']} 篇，核验全文 {summary['verified_files']} 份。", ""])
     if summary["archive_requested"]:
         lines.extend([f"Zotero 回查：条目 {summary['archived']} 篇，附件 {summary['attachments']} 份。"
@@ -285,8 +306,13 @@ def inventory(report, directory, summary=None):
             rel = resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else resolved.as_posix()
             lines.append(f"- 全文　[已核验原文]({quote(rel)})")
         else:
-            status = item.get("full_text", {}).get("status", "待办")
-            lines.append(f"- 全文　{FULL_TEXT_STATUS.get(status, status)}")
+            ft_entry = item.get("full_text", {})
+            status = ft_entry.get("status", "待办")
+            label = FULL_TEXT_STATUS.get(status, status)
+            if status == "full_text_unavailable" and (cls := _access_classification(ft_entry)):
+                if detail_label := ACCESS_CLASSIFICATION_LABELS.get(cls):
+                    label += f"（{detail_label}）"
+            lines.append(f"- 全文　{label}")
         if archive := item.get("archive"):
             lines.append(f"- Zotero　{archive.get('item_key') or archive.get('status') or '待确认'}")
         lines.append(f"- [出版记录]({paper['url']})")
@@ -490,7 +516,10 @@ async def deliver(selection, report, directory, project, config_path, providers,
                 async def call_cnki(operation, payload):
                     return await invoke(sessions[name], spec["operations"], operation, payload)
                 result = await finish_cnki_login(action, params, result, call_cnki)
-                if result.get("verification_window_opened") and not cnki_verification_offered:
+                if (result.get("verification_window_opened")
+                        and not result.get("already_paused")
+                        and not result.get("verification_waited")
+                        and not cnki_verification_offered):
                     cnki_verification_offered = True
                     if await wait_for_cnki_verification(result, call_cnki):
                         result = await call_cnki(action, params)
@@ -515,6 +544,11 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     record.update(file_path=full_text["path"], full_text_verified=True, full_text_url=full_text["url"])
                 pending.append((item, record))
             if pending:
+                verified_ct = sum(bool(rec.get("full_text_verified")) for _, rec in pending)
+                print(
+                    f"[archive] submitting {len(pending)} records ({verified_ct} verified PDFs) to '{collection}'...",
+                    file=sys.stderr, flush=True,
+                )
                 result = await provider_call("wos", "archive_selection", {
                     "collection_name": collection, "records": [record for _, record in pending],
                 })
@@ -531,6 +565,11 @@ async def deliver(selection, report, directory, project, config_path, providers,
                 archive["status"] = "ok"
             archive["archived_count"] = sum(bool(item.get("archive", {}).get("item_key")) for item in items.values())
             archive["attachment_count"] = sum(bool(item.get("archive", {}).get("attachment_key")) for item in items.values())
+            print(
+                f"[archive] status={archive.get('status')}, archived={archive['archived_count']}/{len(papers)}, "
+                f"attachments={archive['attachment_count']}",
+                file=sys.stderr, flush=True,
+            )
 
         # Search and delivery may run in different MCP processes. Retain the site's
         # pending interaction across stages while still allowing DOI/Zotero lookups.
@@ -538,7 +577,9 @@ async def deliver(selection, report, directory, project, config_path, providers,
                   if any(entry.get("state") in {"pending", "blocked"}
                          and (entry.get("result", {}).get("status") in PAUSED or entry.get("state") == "blocked")
                          for section in ("queries", "details") for entry in block.get(section, {}).values())}
-        for paper in papers if archive_only else papers + reserves:
+        queue = papers if archive_only else papers + reserves
+        processed = 0
+        for paper in queue:
             if record_id(paper) not in items:
                 gaps = delivery_summary(report)["direction_full_text_shortfall"]
                 if not any(direction in gaps for direction in paper.get("directions", [])):
@@ -546,11 +587,18 @@ async def deliver(selection, report, directory, project, config_path, providers,
                 papers.append(paper)
                 selection["reserves"].remove(paper)
                 export_record(paper)
+                print(
+                    f"[deliver reserve] promoted ({'/'.join(paper.get('directions', []))}): {paper['title'][:80]}",
+                    file=sys.stderr, flush=True,
+                )
                 checkpoint()
+            processed += 1
+            total_active = len(papers)
             item = items[record_id(paper)]
             previous = item.get("full_text", {})
             if verified(previous.get("path"), paper, source_dir):
                 previous["status"] = "verified"
+                print(f"[deliver {processed}/{total_active}] reused: {paper['title'][:80]}", file=sys.stderr, flush=True)
                 continue
             if archive_only:
                 if previous.get("status") == "verified":
@@ -560,12 +608,24 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     and (previous.get("routes_checked") or any(
                         a.get("operation") in {"download", "search"} for a in previous.get("attempts", [])))
                     and old_selection.get(record_id(paper)) == paper):
+                print(
+                    f"[deliver {processed}/{total_active}] skipped (previously unavailable): {paper['title'][:80]}",
+                    file=sys.stderr, flush=True,
+                )
                 continue
             if previous.get("retry_at"):
                 if datetime.now(timezone.utc) < datetime.fromisoformat(previous["retry_at"]):
                     paused.add(previous.get("retry_provider", "cnki"))
                     continue
-            item["full_text"] = await download(paper, source_dir, provider_call, paused)
+            print(f"[deliver {processed}/{total_active}] fetching: {paper['title'][:80]}", file=sys.stderr, flush=True)
+            outcome = await download(paper, source_dir, provider_call, paused)
+            item["full_text"] = outcome
+            detail_tag = _access_classification(outcome) or ""
+            suffix = f" ({detail_tag})" if detail_tag else ""
+            print(
+                f"[deliver {processed}/{total_active}] {outcome.get('status')}{suffix}: {paper['title'][:80]}",
+                file=sys.stderr, flush=True,
+            )
             checkpoint()
 
         if selection.get("archive") is not False:

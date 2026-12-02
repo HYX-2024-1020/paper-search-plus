@@ -45,7 +45,7 @@ Codex 中可用仓库虚拟环境执行 `scripts/provider.py wos check` 和 `scr
 {"query":"","rows":[{"field":"TI","query":"\"Recursive Self-Improvement\""},{"field":"TS","query":"\"large language models\"","operator":"AND"}],"year_start":2025,"year_end":2026,"sort_by":"time","max_results":5,"include_details":true}
 ```
 
-用已选记录号做 UT 补查或定向导出，再按需获取原文。找到授权下载 PDF 链接时尝试带机构会话获取，只有通过身份核对才使用；同时可走 resolve_full_text 解析 DOI 对应的出版商或 OpenAlex 列出的开放 PDF。需要用出版社提供的无 DOI 版本时，核对原文首页题名和作者，并在任务记录写入出处。
+用已选记录号做 UT 补查或定向导出，再按需获取原文（`wos-local` 进程内复用活跃 Edge 会话并在空闲 20 秒后自动释放，单 UT 交付直达详情页以减少跳转耗时）。详情页提取结构化 `authors_list`、`source_index`、`volume`、`issue`、`pages`、`article_number` 与 `open_access` 标记。找到授权下载 PDF 链接时尝试带机构会话获取（自动跟随如 Elsevier `linkinghub` 的 HTML 跳转并在遇站点人机校验时立即停止），只有通过身份核对才使用；同时通过 `resolve_full_text` 联合 OpenAlex、Europe PMC REST API 与 OSTI 解析开放 PDF，并区分 `paywall_or_no_access`、`oa_unresolved` 与 `bot_challenge_blocked`。需要用出版社提供的无 DOI 版本时，核对原文首页题名和作者，并在任务记录写入出处。
 
 ## 共享 Zotero 归档
 

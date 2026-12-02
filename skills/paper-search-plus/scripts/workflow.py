@@ -38,7 +38,10 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
                 async def call_cnki(operation, payload):
                     return await invoke(client, registry, operation, payload)
                 result = await finish_cnki_login(action, params, result, call_cnki)
-                if result.get("verification_window_opened") and not verification_offered:
+                if (result.get("verification_window_opened")
+                        and not result.get("already_paused")
+                        and not result.get("verification_waited")
+                        and not verification_offered):
                     verification_offered = True
                     if await wait_for_cnki_verification(result, call_cnki):
                         result = await call_cnki(action, params)
@@ -80,6 +83,8 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
             }
             save()
             if phase in {"pending", "blocked"}:
+                if name == "cnki" and result.get("already_paused"):
+                    print("cnki 已处于跨进程暂停态，跳过知网并继续其他来源。", file=sys.stderr, flush=True)
                 return
 
         if name != "cnki" or not plan.get("details_limit"):
@@ -163,19 +168,206 @@ async def search(plan, report, project, config_path, providers, save, retry_bloc
     await asyncio.gather(*(run_provider(name, block) for name, block in plan["providers"].items()))
 
 
+def _clean_scaffold_doi(value: str | None) -> str | None:
+    cleaned = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (value or "").strip(), flags=re.I)
+    return cleaned or None
+
+
+def _parse_scaffold_authors(row: dict, detail: dict, provider_name: str) -> list[str]:
+    if isinstance(row.get("authors_list"), list) and row["authors_list"]:
+        return [str(a).strip() for a in row["authors_list"] if str(a).strip()]
+    if isinstance(detail.get("authors"), list) and detail["authors"]:
+        return [str(a).strip() for a in detail["authors"] if str(a).strip()]
+    raw = row.get("authors")
+    if isinstance(raw, list):
+        return [str(a).strip() for a in raw if str(a).strip()]
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    if provider_name == "wos":
+        from wos_search import parse_wos_authors
+        return parse_wos_authors(raw)
+    parts = [p.strip() for p in re.split(r"[;；,，、]+", raw) if p.strip()]
+    return parts or [raw.strip()]
+
+
+def _infer_item_type(row: dict, detail: dict, provider_name: str) -> tuple[str, str]:
+    raw_type = (detail.get("document_type") or row.get("document_type") or row.get("site_document_type") or "").strip()
+    lowered = raw_type.casefold()
+    if "review" in lowered or "综述" in raw_type:
+        return "journalArticle", "综述"
+    if "conference" in lowered or "proceeding" in lowered or lowered == "cpfd" or "会议" in raw_type:
+        return "conferencePaper", "会议论文"
+    if "thesis" in lowered or "dissertation" in lowered or lowered in {"cdfd", "cmfd"} or "博士" in raw_type or "硕士" in raw_type:
+        return "thesis", "学位论文"
+    return "journalArticle", "期刊论文"
+
+
+def scaffold_selection(report: dict, *, ids: list[str] | None = None, spec: dict | None = None) -> dict:
+    """Build a review-ready selection.json draft from search-report.json without ad-hoc parsing scripts."""
+    spec = spec or {}
+    plan = report.get("plan") or {}
+    query_directions: dict[tuple[str, str], str] = {}
+    for prov, block in (plan.get("providers") or {}).items():
+        for q in block.get("queries") or []:
+            if q.get("id") and q.get("direction"):
+                query_directions[(prov, q["id"])] = q["direction"]
+
+    records_by_key: dict[str, dict] = {}
+    key_by_title_year: dict[tuple[str, int], str] = {}
+    id_lookup: dict[str, str] = {}
+
+    for prov in ("wos", "cnki"):
+        block = (report.get("search") or {}).get(prov) or {}
+        details_map = block.get("details") or {}
+        for qid, entry in (block.get("queries") or {}).items():
+            if entry.get("state") == "skipped":
+                continue
+            direction = query_directions.get((prov, qid))
+            result = entry.get("result") or {}
+            for row in result.get("papers") or []:
+                title = (row.get("title") or "").strip()
+                url = (row.get("url") or "").strip()
+                if not title or not url:
+                    continue
+                detail = (details_map.get(url) or {}).get("result") or {}
+                if detail.get("status") != "ok":
+                    detail = {}
+                doi = _clean_scaffold_doi(detail.get("doi") or row.get("doi"))
+                raw_year = row.get("year")
+                year_match = re.search(r"\b(?:19|20)\d{2}\b", str(raw_year or detail.get("date") or row.get("publication_date") or ""))
+                year = int(year_match.group(0)) if year_match else None
+                if year is None:
+                    continue
+                norm_title = re.sub(r"\W", "", title.casefold())
+                ty_key = (norm_title, year)
+                key = doi.casefold() if doi else key_by_title_year.get(ty_key, f"{norm_title}:{year}")
+                if key not in records_by_key and ty_key in key_by_title_year:
+                    key = key_by_title_year[ty_key]
+                key_by_title_year[ty_key] = key
+
+                item_type, type_label = _infer_item_type(row, detail, prov)
+                authors = _parse_scaffold_authors(row, detail, prov)
+                source = (detail.get("journal") or row.get("journal") or detail.get("conference")
+                          or detail.get("institution") or "").strip()
+                existing = records_by_key.get(key)
+                if existing is None:
+                    existing = {
+                        "title": title,
+                        "authors": authors,
+                        "year": year,
+                        "source": source,
+                        "url": f"https://doi.org/{doi}" if doi else url,
+                        "item_type": item_type,
+                        "type_label": type_label,
+                        "database_urls": {prov: url},
+                        "directions": [direction] if direction else [],
+                        "publication_date": detail.get("date") or row.get("publication_date"),
+                        "research_focus": "",
+                        "reason": "",
+                    }
+                    if doi:
+                        existing["doi"] = doi
+                    for opt in ("volume", "issue", "pages", "article_number", "abstract"):
+                        val = detail.get(opt) or row.get(opt)
+                        if val:
+                            existing[opt] = val
+                    if row.get("open_access"):
+                        existing["open_access"] = True
+                    records_by_key[key] = existing
+                else:
+                    existing["database_urls"].setdefault(prov, url)
+                    if direction and direction not in existing["directions"]:
+                        existing["directions"].append(direction)
+                    if not existing.get("authors") and authors:
+                        existing["authors"] = authors
+                    if not existing.get("doi") and doi:
+                        existing["doi"] = doi
+                        existing["url"] = f"https://doi.org/{doi}"
+                    if not existing.get("source") and source:
+                        existing["source"] = source
+                    for opt in ("volume", "issue", "pages", "article_number", "abstract"):
+                        if not existing.get(opt) and (val := detail.get(opt) or row.get(opt)):
+                            existing[opt] = val
+                    if row.get("open_access"):
+                        existing["open_access"] = True
+
+                id_lookup[url] = key
+                if acc := row.get("accession"):
+                    id_lookup[str(acc).strip().upper()] = key
+                if doi:
+                    id_lookup[doi.casefold()] = key
+
+    requested_ids = list(ids or [])
+    for field_name in ("accessions", "urls", "ids"):
+        requested_ids.extend(spec.get(field_name) or [])
+    if requested_ids:
+        selected = []
+        seen_keys = set()
+        for raw_id in requested_ids:
+            token = str(raw_id).strip()
+            matched_key = (
+                id_lookup.get(token)
+                or id_lookup.get(token.upper())
+                or id_lookup.get((_clean_scaffold_doi(token) or "").casefold())
+            )
+            if matched_key and matched_key not in seen_keys:
+                seen_keys.add(matched_key)
+                selected.append(records_by_key[matched_key])
+    else:
+        selected = list(records_by_key.values())
+
+    output = {
+        "topic": spec.get("topic") or report.get("topic") or plan.get("topic") or "",
+        "question": spec.get("question") or plan.get("question") or "",
+        "criteria": spec.get("criteria") or plan.get("scope") or "",
+        "directions": spec.get("directions") or plan.get("directions") or [],
+        "selected": selected,
+        "reserves": [],
+        "excluded": [],
+    }
+    if spec.get("collection_name"):
+        output["collection_name"] = spec["collection_name"]
+    if spec.get("full_text_targets"):
+        output["full_text_targets"] = spec["full_text_targets"]
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("search", "deliver", "archive"))
-    parser.add_argument("--input", required=True, type=Path, help="Search plan or reviewed selection JSON")
+    parser.add_argument("stage", choices=("search", "deliver", "archive", "scaffold-selection"))
+    parser.add_argument("--input", type=Path, help="Search plan, reviewed selection JSON, or optional scaffold filter JSON")
     parser.add_argument("--report", required=True, type=Path, help="Path to search-report.json")
+    parser.add_argument("--output", type=Path, help="Optional output path for scaffold-selection JSON")
+    parser.add_argument("--ids", help="Comma-separated accessions, DOIs, or database URLs for scaffold-selection")
     configuration = parser.add_mutually_exclusive_group()
     configuration.add_argument("--project", type=Path, help="Optional Codex project overriding MCP configuration")
     configuration.add_argument("--mcp-config", type=Path, help="Explicit stdio MCP JSON or TOML configuration")
     parser.add_argument("--retry-missing", action="store_true", help="Try previously unavailable full texts again")
     parser.add_argument("--retry-blocked", action="store_true", help="Resume a previously denied search after access is restored")
     args = parser.parse_args()
-    data = read_json(args.input)
     path = args.report.resolve()
+
+    if args.stage == "scaffold-selection":
+        if not path.is_file():
+            parser.error(f"Report file not found: {path}")
+        report = read_json(path)
+        spec = read_json(args.input) if args.input else {}
+        ids = [item.strip() for item in (args.ids or "").split(",") if item.strip()]
+        draft = scaffold_selection(report, ids=ids or None, spec=spec)
+        rendered = json.dumps(draft, ensure_ascii=False, indent=2) + "\n"
+        if args.output:
+            from workflow_delivery import text_file
+            out_path = args.output.resolve()
+            text_file(out_path, rendered)
+            print(json.dumps({"stage": "scaffold-selection", "output": str(out_path),
+                              "selected_count": len(draft["selected"])}, ensure_ascii=False))
+        else:
+            print(rendered, end="")
+        return
+
+    if not args.input:
+        parser.error("--input is required for search, deliver, and archive stages")
+    data = read_json(args.input)
     report = read_json(path) if path.is_file() else {"topic": data["topic"]}
     if data["topic"] != report["topic"]:
         parser.error("The input topic must match the report topic")

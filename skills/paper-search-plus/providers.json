@@ -126,7 +126,12 @@
       }
     },
     "source_filters": {
-      "SCI-EXPANDED": "WoS 结果页 Web of Science Index 分面"
+      "SCI-EXPANDED": "WoS 结果页 Web of Science Index 分面（Science Citation Index Expanded）",
+      "SSCI": "WoS 结果页 Web of Science Index 分面（Social Sciences Citation Index）",
+      "AHCI": "WoS 结果页 Web of Science Index 分面（Arts & Humanities Citation Index）",
+      "ESCI": "WoS 结果页 Web of Science Index 分面（Emerging Sources Citation Index）",
+      "CPCI-S": "WoS 结果页 Web of Science Index 分面（Conference Proceedings Citation Index - Science）",
+      "CPCI-SSH": "WoS 结果页 Web of Science Index 分面（Conference Proceedings Citation Index - Social Science & Humanities）"
     },
     "guide": "references/wos.md"
   }

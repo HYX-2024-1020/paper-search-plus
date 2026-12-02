@@ -22,7 +22,10 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env")
 
-from cnki.browser import _cookie_login_signals, check_login_status, get_context, save_cookies, close_context
+from cnki.browser import (
+    _cookie_login_signals, check_login_status, get_context,
+    save_cookies, close_context, set_login_page_active,
+)
 from cnki.verification import (
     DEFAULT_WAIT, guard_operation, pause_if_active, resume_after_verification, verification_result,
 )
@@ -131,6 +134,7 @@ async def cnki_open_login_page(wait_seconds: int = DEFAULT_WAIT) -> dict:
 
         if login_detected and not login_page.is_closed():
             await minimize_window(login_page)
+        set_login_page_active(not login_detected and not login_page.is_closed())
         if os.getenv("COOKIE_FILE"):
             n = await save_cookies(ctx)
         else:

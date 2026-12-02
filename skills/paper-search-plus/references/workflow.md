@@ -31,7 +31,13 @@
 
 ## 交付阶段
 
-程序返回码 3 表示部分交付。查看 `delivery_summary` 中的缺失全文、受阻数据库、同方向待筛候选和 Zotero 回查数。补查后更新选择清单并续跑。用 `research_focus` 保存依据摘要提炼的研究问题或技术进展，执行器将其写入逐篇对照表。
+程序返回码 3 表示部分交付。查看 `delivery_summary` 中的 `targets_met`（各方向全文目标与 Zotero 归档均已达成但保留付费墙/暂缺全文题录时为 `true`）、缺失全文、受阻数据库、同方向待筛候选和 Zotero 回查数。交付阶段会在 `stderr` 逐篇输出实时进度。补查后更新选择清单并续跑。用 `research_focus` 保存依据摘要提炼的研究问题或技术进展，执行器将其写入逐篇对照表。
+
+可用内置子命令从 `search-report.json` 自动抽取规范化作者、DOI、卷期页码与数据库链接，生成待审阅的 `selection.json` 骨架（可按 `--ids` 传入 WoS 记录号、DOI 或数据库链接筛选）：
+
+```sh
+python -X utf8 skills/paper-search-plus/scripts/workflow.py scaffold-selection --report search-report.json --output selection.json
+```
 
 各方向的默认全文目标取首次入选数，补选时保留这个目标。用户指定各方向篇数时，用 `full_text_targets` 按方向填写目标。补查后仍缺原文的题录继续列出。
 

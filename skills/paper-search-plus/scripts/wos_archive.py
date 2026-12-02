@@ -1,4 +1,5 @@
 """Archive an exported WoS journal article and its verified PDF in local Zotero."""
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import re
@@ -10,15 +11,21 @@ from mcp.server.fastmcp import FastMCP
 import pymupdf
 
 from cnki import zotero
-
-mcp = FastMCP("wos-local")
-from wos_search import wos_search
-
-mcp.tool()(wos_search)
+from wos_search import close_wos_session, wos_search
 from zotero_delivery import archive_selection, reuse_zotero_full_text
-
 from wos_delivery import resolve_full_text
 
+
+@asynccontextmanager
+async def _lifespan(server):
+    try:
+        yield {}
+    finally:
+        await close_wos_session()
+
+
+mcp = FastMCP("wos-local", lifespan=_lifespan)
+mcp.tool()(wos_search)
 mcp.tool()(archive_selection)
 mcp.tool()(reuse_zotero_full_text)
 mcp.tool()(resolve_full_text)

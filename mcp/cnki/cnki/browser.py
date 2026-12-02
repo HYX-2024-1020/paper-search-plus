@@ -27,11 +27,72 @@ load_dotenv(_ROOT / ".env")
 # 默认路径相对项目根目录，便于移植；可用 .env 覆盖为绝对路径
 PROFILE_DIR  = os.getenv("PROFILE_DIR",  str(_ROOT / ".browser_profile"))
 COOKIE_FILE  = os.getenv("COOKIE_FILE",  str(_ROOT / ".cnki_cookies.json"))
+IDLE_CLOSE_SECONDS = float(os.getenv("CNKI_IDLE_CLOSE_SECONDS", "20"))
 
 # 模块级单例
 _playwright: Optional[Playwright]      = None
 _context:    Optional[BrowserContext]  = None
 _lock = asyncio.Lock()
+_idle_task: Optional[asyncio.Task]     = None
+_login_page_active: bool               = False
+
+
+class ProfileInUseError(RuntimeError):
+    """持久化浏览器配置目录正被另一进程占用时抛出。"""
+
+
+def _is_profile_lock_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    markers = (
+        "processsingleton",
+        "profile appears to be in use",
+        "user data directory is already in use",
+        "cannot create profile",
+        "singletonlock",
+    )
+    return any(marker in text for marker in markers)
+
+
+def set_login_page_active(active: bool) -> None:
+    global _login_page_active
+    _login_page_active = bool(active)
+
+
+def cancel_idle_close() -> None:
+    global _idle_task
+    task = _idle_task
+    _idle_task = None
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def schedule_idle_close(delay: Optional[float] = None) -> None:
+    """空闲一段时间后自动关闭 Edge 释放 PROFILE_DIR 锁，避免常驻 MCP 与工作流冲突。"""
+    global _idle_task
+    cancel_idle_close()
+    wait = IDLE_CLOSE_SECONDS if delay is None else float(delay)
+    if wait <= 0:
+        return
+
+    async def _close_when_idle():
+        global _idle_task
+        try:
+            await asyncio.sleep(wait)
+            from . import verification
+            if _lock.locked() or _login_page_active or verification.is_busy_or_waiting():
+                return
+            if _context is not None:
+                await close_context()
+        except asyncio.CancelledError:
+            return
+        finally:
+            if _idle_task is asyncio.current_task():
+                _idle_task = None
+
+    try:
+        _idle_task = asyncio.create_task(_close_when_idle())
+    except RuntimeError:
+        _idle_task = None
 
 
 async def _context_alive(ctx: BrowserContext) -> bool:
@@ -77,6 +138,10 @@ async def _launch_context() -> BrowserContext:
                 accept_downloads=True, locale="zh-CN", args=background_args(),
             )
         except Exception as exc:
+            if _is_profile_lock_error(exc):
+                raise ProfileInUseError(
+                    "知网浏览器配置目录正被另一进程占用，请等待约 20 秒其空闲释放或关闭对应 Edge 窗口后重试。"
+                ) from exc
             if channel is None or "not found" not in str(exc).lower() and "doesn't exist" not in str(exc).lower():
                 raise
 
@@ -84,6 +149,7 @@ async def _launch_context() -> BrowserContext:
 async def get_context() -> BrowserContext:
     """获取（或创建）全局浏览器上下文，启动一次后复用；失效则自动重建。"""
     global _playwright, _context
+    cancel_idle_close()
 
     async with _lock:
         if _context is not None:
@@ -116,22 +182,25 @@ async def get_context() -> BrowserContext:
 
 
 async def close_context():
-    """关闭浏览器（服务器退出时调用）。"""
-    global _playwright, _context
-    ctx, pw = _context, _playwright
-    _context = None
-    _playwright = None
-    try:
-        if ctx:
-            await ctx.close()
-    except Exception:
-        pass
-    finally:
-        if pw:
-            try:
-                await pw.stop()
-            except Exception:
-                pass
+    """关闭浏览器（服务器退出或空闲超时时调用）。"""
+    global _playwright, _context, _login_page_active
+    cancel_idle_close()
+    _login_page_active = False
+    async with _lock:
+        ctx, pw = _context, _playwright
+        _context = None
+        _playwright = None
+        try:
+            if ctx:
+                await ctx.close()
+        except Exception:
+            pass
+        finally:
+            if pw:
+                try:
+                    await pw.stop()
+                except Exception:
+                    pass
 
 
 # ─── Cookie 管理 ────────────────────────────────────────────

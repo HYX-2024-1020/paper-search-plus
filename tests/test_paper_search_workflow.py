@@ -351,3 +351,253 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         archive_mock.assert_awaited_once_with(
             str(self.folder / (stem + ".ris")), str(pdf_path), record["url"], "Test"
         )
+
+    async def test_wos_apply_sort_dismisses_overlay_on_failure(self):
+        from playwright.async_api import TimeoutError as BrowserTimeout
+
+        page = Mock()
+        sort_btn = Mock()
+        sort_btn.inner_text = AsyncMock(return_value="Relevance")
+        sort_btn.click = AsyncMock()
+        failing_item = Mock()
+        failing_item.count = AsyncMock(return_value=1)
+        failing_item.wait_for = AsyncMock(side_effect=BrowserTimeout("timed out"))
+        backdrop = Mock()
+        backdrop.count = AsyncMock(return_value=1)
+        backdrop.first.wait_for = AsyncMock()
+        links = Mock()
+        links.count = AsyncMock(return_value=0)
+
+        def locator(sel):
+            if sel == "#selectSortOption":
+                return sort_btn
+            if "times-cited-descending" in sel:
+                m = Mock()
+                m.first = failing_item
+                return m
+            if sel == ".cdk-overlay-backdrop-showing":
+                return backdrop
+            if sel == 'h3 a[href*="/full-record/"]':
+                return links
+            m = Mock()
+            m.count = AsyncMock(return_value=0)
+            return m
+
+        page.locator = locator
+        page.keyboard.press = AsyncMock()
+
+        result = await wos_search._apply_sort(page, "citations")
+        self.assertEqual(result, "unconfirmed")
+        page.keyboard.press.assert_awaited_once_with("Escape")
+
+    def test_wos_metadata_parsers_and_oa_html_parser(self):
+        import wos_delivery
+
+        authors = wos_search.parse_wos_authors(
+            "Forrer, F (Forrer, Felicitas) [1] ; Rubo, M (Rubo, Marius) [2] ; Meyer, AH (Meyer, Andrea H.) [1] , [4]"
+        )
+        self.assertEqual(authors, ["Forrer, Felicitas", "Rubo, Marius", "Meyer, Andrea H."])
+
+        inline = wos_search._parse_inline_biblio("Free Full Text\nVolume33Issue1Page163-173\nDOI10.1002/erv.3135")
+        self.assertEqual(inline["volume"], "33")
+        self.assertEqual(inline["issue"], "1")
+        self.assertEqual(inline["pages"], "163-173")
+
+        codes = wos_search._extract_index_codes([
+            "Social Sciences Citation Index (SSCI)",
+            "Science Citation Index Expanded (SCI-EXPANDED)",
+            "in SSCI edition",
+        ])
+        self.assertEqual(codes, ["SSCI", "SCI-EXPANDED"])
+        self.assertIsNotNone(wos_search._index_facet_pattern("AHCI").search("Arts & Humanities Citation Index (A&HCI)"))
+
+        parser = wos_delivery.ArticlePDFLinks()
+        parser.feed(
+            '<head><meta HTTP-EQUIV="REFRESH" content="2; url=\'/retrieve/articleSelectSinglePerm?Redirect=https%3A%2F%2Fwww.sciencedirect.com%2Fscience%2Farticle%2Fpii%2FS123\'"/>'
+            '<meta name="citation_pdf_url" content="https://example.org/paper.pdf"></head>'
+            '<body><a href="/1660-4601/19/5/2848/pdf?version=1">Download PDF</a></body>'
+        )
+        self.assertEqual(len(parser.redirects), 1)
+        self.assertIn("articleSelectSinglePerm", parser.redirects[0])
+        self.assertEqual(parser.links, ["https://example.org/paper.pdf"])
+        self.assertEqual(parser.body_links, ["/1660-4601/19/5/2848/pdf?version=1"])
+        self.assertTrue(wos_delivery._looks_like_challenge_html("<title>Just a moment...</title><div class='cf-turnstile'>"))
+        self.assertFalse(wos_delivery._looks_like_challenge_html("<title>Normal Academic Article</title>"))
+
+    async def test_cnki_already_paused_vs_fresh_wait_and_profile_in_use(self):
+        import provider
+        from cnki import browser as cnki_browser, verification as gate
+
+        marker = self.folder / "paused"
+        marker.touch()
+        called = False
+
+        @gate.guard_operation
+        async def sample_op(captcha_wait: int = 30):
+            nonlocal called
+            called = True
+            return {"status": "ok"}
+
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", None),
+              patch.object(cnki_browser, "schedule_idle_close", Mock())):
+            res = await sample_op()
+        self.assertFalse(called)
+        self.assertTrue(res["already_paused"])
+        self.assertFalse(res["verification_window_opened"])
+        self.assertFalse(res["verification_waited"])
+        self.assertFalse(await provider.wait_for_cnki_verification(res, AsyncMock()))
+
+        # Fresh verification: waits passively and retries once upon resolution
+        marker.unlink(missing_ok=True)
+        page = Mock()
+        page.is_closed.return_value = False
+        attempts = 0
+
+        @gate.guard_operation
+        async def fresh_op(captcha_wait: int = 2):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                gate._pending_page = page
+                marker.touch()
+                return gate.verification_result()
+            return {"status": "ok", "papers": [{"title": "Recovered"}]}
+
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", None),
+              patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "_wait_for_manual_verification", AsyncMock(return_value=(True, 3, "resumed"))) as wait_mock,
+              patch.object(cnki_browser, "schedule_idle_close", Mock())):
+            res2 = await fresh_op(captcha_wait=5)
+        wait_mock.assert_awaited_once_with(5)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(res2["status"], "ok")
+
+        # Already waited in MCP: workflow wait_for_cnki_verification must not double-wait
+        waited_res = gate.verification_result(already_paused=False, verification_window_opened=True,
+                                              verification_waited=True, waited_seconds=30)
+        call_cnki = AsyncMock()
+        self.assertFalse(await provider.wait_for_cnki_verification(waited_res, call_cnki))
+        call_cnki.assert_not_awaited()
+
+        # Profile lock surfaces structured status
+        @gate.guard_operation
+        async def locked_op():
+            raise cnki_browser.ProfileInUseError("profile locked")
+
+        with (patch.object(gate, "_pause_file", self.folder / "none"),
+              patch.object(cnki_browser, "schedule_idle_close", Mock())):
+            res3 = await locked_op()
+        self.assertEqual(res3["status"], "profile_in_use")
+
+    async def test_cnki_idle_auto_close_respects_waiting_state(self):
+        import asyncio
+        from cnki import browser as cnki_browser, verification as gate
+
+        close_mock = AsyncMock()
+        with (patch.object(cnki_browser, "_context", object()),
+              patch.object(cnki_browser, "_login_page_active", False),
+              patch.object(cnki_browser, "close_context", close_mock),
+              patch.object(gate, "is_busy_or_waiting", return_value=True)):
+            cnki_browser.schedule_idle_close(0.03)
+            await asyncio.sleep(0.08)
+        close_mock.assert_not_awaited()
+
+        with (patch.object(cnki_browser, "_context", object()),
+              patch.object(cnki_browser, "_login_page_active", False),
+              patch.object(cnki_browser, "close_context", close_mock),
+              patch.object(gate, "is_busy_or_waiting", return_value=False)):
+            cnki_browser.schedule_idle_close(0.03)
+            await asyncio.sleep(0.08)
+        close_mock.assert_awaited_once()
+
+    async def test_workflow_already_paused_cnki_does_not_poll_resume(self):
+        plan = {"queries": [{"id": "q1", "parameters": {"query": "SU='测试'"}}]}
+        state = {}
+        invoke = AsyncMock(return_value={
+            "status": "verification_required",
+            "verification_required": True,
+            "already_paused": True,
+            "verification_window_opened": False,
+        })
+        wait_mock = AsyncMock(return_value=True)
+        with (patch.object(workflow, "connect", connection),
+              patch.object(workflow, "invoke", invoke),
+              patch.object(workflow, "wait_for_cnki_verification", wait_mock)):
+            await workflow.search_provider("cnki", {"server": "cnki-local", "operations": {}},
+                                           None, None, plan, state, lambda: None)
+        wait_mock.assert_not_awaited()
+        self.assertEqual(state["queries"]["q1"]["state"], "pending")
+
+    async def test_targets_met_banner_and_scaffold_selection(self):
+        # 1. Verify targets_met=True when direction shortfalls are 0 despite retained paywalled paper
+        async def download(paper, directory, *_):
+            if paper is self.papers[0]:
+                return {
+                    "status": "full_text_unavailable", "routes_checked": True,
+                    "attempts": [{"access_classification": "paywall_or_no_access"}],
+                }
+            directory.mkdir(exist_ok=True)
+            path = directory / "ok.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((30, 50), paper["title"])
+                doc.save(path)
+            return {"status": "verified", "path": str(path), "url": paper["url"]}
+
+        await self.run_delivery(self.selection, download)
+        summary = self.report["delivery_summary"]
+        self.assertEqual(summary["status"], "partial")
+        self.assertTrue(summary["targets_met"])
+        inv = (self.folder / "文献清单.md").read_text(encoding="utf-8")
+        self.assertIn("目标已达成（保留暂缺全文题录）", inv)
+        self.assertIn("出版商付费墙或无订阅权限", inv)
+
+        # 2. Verify scaffold_selection merges WoS + CNKI and filters by accession/URL cleanly
+        report = {
+            "topic": "Test Topic",
+            "plan": {
+                "topic": "Test Topic", "question": "Q?", "scope": "2022-2026",
+                "directions": ["D1", "D2"],
+                "providers": {
+                    "wos": {"queries": [{"id": "w1", "direction": "D1"}]},
+                    "cnki": {"queries": [{"id": "c1", "direction": "D2"}]},
+                },
+            },
+            "search": {
+                "wos": {"queries": {"w1": {"state": "complete", "result": {"papers": [
+                    {
+                        "title": "Alpha Study", "accession": "WOS:0001", "year": 2025,
+                        "url": "https://www.webofscience.com/wos/woscc/full-record/WOS:0001",
+                        "authors": "Doe, J (Doe, Jane) [1] ; Roe, R (Roe, Richard) [2]",
+                        "journal": "Journal A", "document_type": "Review", "doi": "10.1000/alpha",
+                        "volume": "12", "issue": "3", "pages": "10-20", "open_access": True,
+                    }
+                ]}}}},
+                "cnki": {
+                    "queries": {"c1": {"state": "complete", "result": {"papers": [
+                        {
+                            "title": "中文综述", "year": "2024", "journal": "心理学报",
+                            "authors": "张三; 李四", "document_type": "CJFD",
+                            "url": "https://kns.cnki.net/kcms2/article/abstract?v=xyz",
+                        }
+                    ]}}},
+                    "details": {
+                        "https://kns.cnki.net/kcms2/article/abstract?v=xyz": {
+                            "state": "complete",
+                            "result": {"status": "ok", "doi": "10.1000/cnki1", "abstract": "摘要内容", "authors": ["张三", "李四"]},
+                        }
+                    },
+                },
+            },
+        }
+        draft = workflow.scaffold_selection(report, ids=["WOS:0001", "https://kns.cnki.net/kcms2/article/abstract?v=xyz"])
+        self.assertEqual(len(draft["selected"]), 2)
+        first, second = draft["selected"]
+        self.assertEqual(first["authors"], ["Doe, Jane", "Roe, Richard"])
+        self.assertEqual(first["type_label"], "综述")
+        self.assertEqual(first["volume"], "12")
+        self.assertTrue(first["open_access"])
+        self.assertEqual(second["authors"], ["张三", "李四"])
+        self.assertEqual(second["doi"], "10.1000/cnki1")
+        self.assertEqual(second["directions"], ["D2"])
