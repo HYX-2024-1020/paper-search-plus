@@ -1280,52 +1280,6 @@ class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(clickword.enabled())
 
 
-class BlockPuzzleSwapTests(unittest.IsolatedAsyncioTestCase):
-    """点选/输入类验证改判成滑块：URL 改写 + 页面切换。"""
-
-    def test_swap_challenge_type_rewrites_only_verify_urls(self):
-        from cnki import captcha
-
-        url = ("https://kns.cnki.net/verify/home?captchaType=clickWord&ident=d3624d"
-               "&captchaId=abc-1&returnUrl=https%3A%2F%2Fkns.cnki.net%2Fkns8s%2F")
-        swapped = captcha.swap_challenge_type(url)
-        self.assertIn("captchaType=blockPuzzle", swapped)
-        self.assertIn("ident=d3624d", swapped)
-        self.assertIn("captchaId=abc-1", swapped)
-        self.assertIn("returnUrl=", swapped)
-        # 非验证页不改写
-        plain = "https://kns.cnki.net/kns8s/search"
-        self.assertEqual(captcha.swap_challenge_type(plain), plain)
-
-    async def test_switch_to_block_puzzle_navigates_and_waits_for_slider(self):
-        from cnki import captcha
-
-        page = Mock()
-        page.url = "https://kns.cnki.net/verify/home?captchaType=clickWord&ident=aa11bb&captchaId=c-1"
-        page.goto = AsyncMock()
-        visible = {"count": 0}
-
-        async def is_visible(_page, _selector):
-            visible["count"] += 1
-            return visible["count"] >= 2
-
-        with patch.object(captcha, "_visible", is_visible), \
-             patch.object(captcha, "is_challenge_url", return_value=True), \
-             patch.object(captcha, "enabled", return_value=True):
-            self.assertTrue(await captcha.switch_to_block_puzzle(page))
-        self.assertIn("captchaType=blockPuzzle", page.goto.await_args.args[0])
-
-    async def test_switch_is_skipped_when_already_block_puzzle(self):
-        from cnki import captcha
-
-        page = Mock()
-        page.url = "https://kns.cnki.net/verify/home?captchaType=blockPuzzle&ident=aa11bb&captchaId=c-1"
-        page.goto = AsyncMock()
-        with patch.object(captcha, "enabled", return_value=True):
-            self.assertFalse(await captcha.switch_to_block_puzzle(page))
-        page.goto.assert_not_awaited()
-
-
 class ChainReviewTests(unittest.IsolatedAsyncioTestCase):
     """全链路复查补充：API 版拼图定位、换判前置条件、常驻服务回退。"""
 
@@ -1333,16 +1287,6 @@ class ChainReviewTests(unittest.IsolatedAsyncioTestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name).resolve()
-
-    async def test_switch_requires_ident_or_captcha_id(self):
-        from cnki import captcha
-
-        page = Mock()
-        page.url = "https://kns.cnki.net/verify/home?captchaType=clickWord"
-        page.goto = AsyncMock()
-        with patch.object(captcha, "enabled", return_value=True):
-            self.assertFalse(await captcha.switch_to_block_puzzle(page))
-        page.goto.assert_not_awaited()
 
     async def test_resident_endpoint_falls_back_to_stdio(self):
         import provider

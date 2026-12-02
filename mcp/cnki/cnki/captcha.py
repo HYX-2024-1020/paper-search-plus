@@ -19,7 +19,7 @@ import os
 import random
 import sys
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 from PIL import Image
@@ -112,56 +112,6 @@ def _match_scores(background: Image.Image, piece: Image.Image) -> list[tuple[flo
         scores.append((float(diff[mask].mean()), x))
     scores.sort()
     return scores
-
-
-def swap_challenge_type(url: str, captcha_type: str = "blockPuzzle") -> str:
-    """把验证页 URL 的 ``captchaType`` 换成滑块，保留 ident/captchaId/returnUrl。
-
-    知网按 URL 参数决定渲染哪个组件，并向 ``/verify-api/get`` 请求对应类型；
-    实测接口会照单发滑块挑战，而 ``/verify-api/web/check`` 只看本次 get 拿到的
-    token，因此点选/输入类挑战可以改判成滑块来解。
-    """
-    parts = urlsplit(url or "")
-    if "/verify/" not in parts.path:
-        return url
-    query = parse_qs(parts.query, keep_blank_values=True)
-    query["captchaType"] = [captcha_type]
-    return urlunsplit((parts.scheme, parts.netloc, parts.path,
-                       urlencode(query, doseq=True), parts.fragment))
-
-
-async def switch_to_block_puzzle(page) -> bool:
-    """点选/输入类验证页 → 以 blockPuzzle 重新打开，等滑块控件出现。
-
-    服务端偶尔会把验证页再次重定向回点选，因此最多重开两次；仍没有滑块就放弃，
-    交给人工流程（此时页面通常已变成滑块，人工也更省事）。
-    """
-    if not enabled():
-        return False
-    current = getattr(page, "url", "") or ""
-    if "ident=" not in current and "captchaId=" not in current:
-        # 没有 ident/captchaId 的验证页无法换判（接口会回「未注册服务」）。
-        return False
-    target = swap_challenge_type(current)
-    if target == current:
-        return False
-    for attempt in range(2):
-        try:
-            await page.goto(target, wait_until="domcontentloaded", timeout=20000)
-        except BrowserError:
-            return False
-        for _ in range(20):
-            if await _visible(page, _PUZZLE_SELECTOR):
-                return True
-            if not is_challenge_url(page.url):
-                return False
-            await asyncio.sleep(0.25)
-        print(f"知网换判滑块：第 {attempt + 1} 次未出现滑块（{(page.url or '')[:80]}）",
-              file=sys.stderr, flush=True)
-        target = swap_challenge_type(getattr(page, "url", ""))
-        if target == getattr(page, "url", ""):
-            return False
-    return False
 
 
 async def _read_state(page) -> dict | None:
