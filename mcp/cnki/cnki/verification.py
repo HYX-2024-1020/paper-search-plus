@@ -230,8 +230,7 @@ def guard_operation(operation):
                             )
                             if state == "verification_repeated":
                                 result["message"] = (
-                                    "验证通过后知网再次跳回验证页，已自动关闭该任务页并保持暂停"
-                                    "（通常为站点反自动化风控拒绝当前自动化会话，或网络出口跳变导致验证票据失效）。"
+                                    "验证通过后知网再次跳回验证页，已自动关闭该任务页并保持暂停。"
                                     "请勿连续提交验证，待确认可正常访问后再明确恢复。"
                                 )
                             elif state == "verification_page_closed":
