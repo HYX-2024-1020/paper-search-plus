@@ -55,6 +55,9 @@ async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
             const text = selectors => document.querySelector(selectors)?.textContent?.trim() || null;
             const citation = text('.doc-top .top-tip') || '';
             const journalLine = citation.match(/^(.+?)\s*\.\s*((?:19|20)\d{2})\s*,\s*\d+\s*\(/s);
+            // 知网题录行形如「《管理世界》 . 2024 ,59 (03) : 34-53 查看该刊数据库收录来源」
+            const biblio = citation.match(
+                /\.\s*((?:19|20)\d{2})\s*,\s*(\d+)\s*\(\s*([0-9A-Za-z\-]+)\s*\)\s*:\s*([0-9A-Za-z+\-–]+)/);
             const authorLinks = [...document.querySelectorAll('#authorpart a')]
                 .map(a => a.innerText.trim()).filter(Boolean);
             const authorMeta = [...document.querySelectorAll('meta[name="citation_author" i]')]
@@ -66,6 +69,9 @@ async def details(detail_url: str, captcha_wait: int = DEFAULT_WAIT):
                 doi: meta('citation_doi') || doi?.[1] || null,
                 date: meta('citation_publication_date') || meta('citation_date') || journalLine?.[2] || null,
                 journal: meta('citation_journal_title') || journalLine?.[1].trim() || null,
+                volume: biblio?.[2] || null,
+                issue: biblio?.[3] || null,
+                pages: biblio?.[4] || null,
                 conference: meta('citation_conference_title'),
                 institution: meta('citation_dissertation_institution'),
                 abstract: text('#ChDivSummary') || text('.abstract-text') || text('#abstract_text'),
