@@ -578,20 +578,46 @@ async def deliver(selection, report, directory, project, config_path, providers,
                          and (entry.get("result", {}).get("status") in PAUSED or entry.get("state") == "blocked")
                          for section in ("queries", "details") for entry in block.get(section, {}).values())}
         queue = papers if archive_only else papers + reserves
+        reserve_attempts = report.setdefault("reserve_attempts", {})
         processed = 0
         for paper in queue:
             if record_id(paper) not in items:
                 gaps = delivery_summary(report)["direction_full_text_shortfall"]
                 if not any(direction in gaps for direction in paper.get("directions", [])):
                     continue
+                providers_of = {name for name in (paper.get("database_urls") or {})
+                                if name in {"cnki", "wos"}}
+                if providers_of and providers_of <= paused:
+                    # 该库处于暂停/待人工验证状态，明知下不到就不提升，避免清单与 Zotero 膨胀。
+                    print(
+                        f"[deliver reserve] skipped ({'/'.join(sorted(providers_of))} 暂停中): "
+                        f"{paper['title'][:80]}",
+                        file=sys.stderr, flush=True,
+                    )
+                    continue
+                # 先尝试拿到全文，成功后才转正；未补齐全文的备选只在报告里留尝试记录。
+                outcome = await download(paper, source_dir, provider_call, paused)
+                reserve_attempts[record_id(paper)] = outcome
+                if outcome.get("status") != "verified":
+                    print(
+                        f"[deliver reserve] not promoted ({outcome.get('status')}): {paper['title'][:80]}",
+                        file=sys.stderr, flush=True,
+                    )
+                    checkpoint()
+                    continue
                 papers.append(paper)
-                selection["reserves"].remove(paper)
+                try:
+                    selection["reserves"].remove(paper)
+                except ValueError:
+                    pass
+                items[record_id(paper)] = {"full_text": outcome}
                 export_record(paper)
                 print(
                     f"[deliver reserve] promoted ({'/'.join(paper.get('directions', []))}): {paper['title'][:80]}",
                     file=sys.stderr, flush=True,
                 )
                 checkpoint()
+                continue
             processed += 1
             total_active = len(papers)
             item = items[record_id(paper)]

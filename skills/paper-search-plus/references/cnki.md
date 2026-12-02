@@ -7,6 +7,7 @@
 - cnki_search 的 search_mode="professional" 进入知网高级检索页，再选择「专业检索」。网页帮助确认 SU（主题）、TI（篇名）、KY（关键词）、AB（摘要）、TKA（篇关摘）、LY（来源）、DOI、CF 等字段。参考网页给出的引号和布尔语法，拆开长查询试查。
 - 真实冒烟使用 SU='大语言模型' and SU=('自我改进' + '自训练' + '自进化')，传 db_code="CJFD" 和 sort_by="citations"，核对了专业检索、期刊筛选和知网被引降序控件。CNKI 空白被引单元格返回 null。核对词法时可用短表达式，勿把不同数据库的语法直接复用。
 - 支持 sort_by="relevance"、"time"、"citations" 和 max_pages。分别记录网站显示总量、读取行数、去重后的候选数和硬筛选后的可用量。返回排序控件证据、样本顺序及缺失值数量。控件未确认或观察到顺序矛盾时，时间与被引结果只按样本重排。
+- 知网专业检索结果页没有「来源类别」分面（该分面只在总库/高级检索视图）。当 `search_mode="professional"` 同时传 `source_index` 时，若检索式只由 `SU='…'` 组成，会自动降级为基础检索再去勾选分面，并在结果里返回 `search_mode_fallback: "professional_source_filter"` 与 `original_query`；含 TI/KY/AB 等字段的复合检索式不降级，以免改变检索含义。分面失败时 `source_filter.diagnostics` 会给出分组是否找到、可见标签、点击后勾选态与结果总数变化。
 - db_code 可用 CJFD（期刊）、CPFD（会议）、CDFD（博士）或 CMFD（硕士）。依靠文献类型分面或结果行的「数据库」字段核对。年份条件严格过滤。source_index 执行结果页来源类别，可选 EI、北大核心、CSCD、CSSCI、SCI。每轮选一个，再合并结果。只有分面确认才给题录打来源类别标签。单篇 Engineering Village accession number 需要独立核验。
 - 用 cnki_details 查询选中记录的原始页，返回能读取的摘要、DOI、来源和类型证据。若题录或摘要信息不完整，可用出版社验证。采用基本搜索补查时传 search_mode="basic"，并在检索记录说明原因和实际执行方式。
 

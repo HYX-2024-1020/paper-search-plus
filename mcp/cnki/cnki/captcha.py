@@ -18,13 +18,20 @@ import io
 import os
 import random
 import sys
-from urllib.parse import urlsplit
+import time
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 from PIL import Image
 from playwright.async_api import Error as BrowserError
 
 _MAX_ATTEMPTS = 4
+# 反爬策略：短时间连续解题会直接把风控从滑块升级为点选文字（clickWord），
+# 因此解题成功后先冷却，并在时间窗内限制解题次数。
+_SOLVE_COOLDOWN = float(os.getenv("CNKI_CAPTCHA_COOLDOWN", "6"))
+_SOLVE_WINDOW_SECONDS = float(os.getenv("CNKI_CAPTCHA_WINDOW", "300"))
+_SOLVE_WINDOW_LIMIT = int(os.getenv("CNKI_CAPTCHA_WINDOW_LIMIT", "3"))
+_solve_history: list[float] = []
 # 拼图块只取不透明的部分参与匹配，避免边缘半透明像素干扰。
 _ALPHA_THRESHOLD = 200
 # 匹配置信度阈值：代价过高或与次优解差距过小时视为不可信，换图重试。
@@ -61,6 +68,15 @@ def enabled() -> bool:
 def is_challenge_url(url: str) -> bool:
     path = urlsplit(url or "").path.lower()
     return any(part in path for part in _CHALLENGE_HINTS)
+
+
+def challenge_type(url: str) -> str | None:
+    """从验证页 URL 读出验证码形态（blockPuzzle / clickWord …）。"""
+    try:
+        values = parse_qs(urlsplit(url or "").query).get("captchaType")
+    except ValueError:
+        return None
+    return values[0] if values else None
 
 
 def _decode_data_url(src: str) -> Image.Image | None:
@@ -185,8 +201,23 @@ async def solve_block_puzzle(page, attempts: int = _MAX_ATTEMPTS) -> bool:
     """尝试自动通过滑块拼图。返回是否已放行。"""
     if not enabled():
         return False
+    now = time.monotonic()
+    recent = [stamp for stamp in _solve_history if now - stamp < _SOLVE_WINDOW_SECONDS]
+    _solve_history[:] = recent
+    if len(recent) >= _SOLVE_WINDOW_LIMIT:
+        print(
+            f"知网滑块验证：{_SOLVE_WINDOW_SECONDS:.0f} 秒内已解题 {len(recent)} 次，"
+            "为避免风控升级为点选文字验证，本次转入人工流程。",
+            file=sys.stderr, flush=True,
+        )
+        return False
     previous_bg = None
     for attempt in range(1, attempts + 1):
+        ctype = challenge_type(page.url)
+        if ctype and ctype != "blockPuzzle":
+            print(f"知网滑块验证：当前为 {ctype} 验证（非滑块拼图），转入人工流程",
+                  file=sys.stderr, flush=True)
+            return False
         print(f"知网滑块验证：开始第 {attempt} 次（{page.url.split('?')[0]}）", file=sys.stderr, flush=True)
         if not is_challenge_url(page.url) and not await _visible(page, ".verifybox"):
             return True
@@ -228,7 +259,10 @@ async def solve_block_puzzle(page, attempts: int = _MAX_ATTEMPTS) -> bool:
             print(f"知网滑块拖动失败：{error}", file=sys.stderr, flush=True)
             return False
         if await _left_challenge(page):
+            _solve_history.append(time.monotonic())
             print("知网滑块验证：已通过", file=sys.stderr, flush=True)
+            if _SOLVE_COOLDOWN > 0:
+                await asyncio.sleep(_SOLVE_COOLDOWN)
             return True
         # 失败后站点一般会自动换图；没换就点刷新按钮，再来一次。
         if not await _wait_new_puzzle(page, previous_bg, timeout=3.0):

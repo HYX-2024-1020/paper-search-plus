@@ -13,6 +13,7 @@ import tomllib
 
 SKILL = Path(__file__).resolve().parents[1]
 INTERACTIVE_WAIT = 30
+PROFILE_IN_USE_WAIT = 30
 PAUSED = {"verification_required", "search_interrupted_by_verification",
           "institutional_login_pending", "cnki_login_pending", "rate_limited",
           "zotero_authorization_required", "profile_in_use"}
@@ -131,6 +132,15 @@ async def invoke(client, operations, action, payload):
 
     try:
         result = await call(client, operations[action], payload)
+        if isinstance(result, dict) and result.get("status") == "profile_in_use":
+            # 宿主 MCP 完成登录后仍会占用浏览器配置约 20 秒；这里自动退避重试，
+            # 免得工作流因一次锁冲突整段退回 pending。
+            deadline = asyncio.get_running_loop().time() + PROFILE_IN_USE_WAIT
+            while asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(5)
+                result = await call(client, operations[action], payload)
+                if not (isinstance(result, dict) and result.get("status") == "profile_in_use"):
+                    break
         if isinstance(result, dict):
             return result
     except (McpError, RuntimeError, OSError, TimeoutError) as error:

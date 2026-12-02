@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import unicodedata
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -86,7 +87,12 @@ class ArticlePDFLinks(HTMLParser):
                 return
             lowered = href.lower()
             if (lowered.endswith(".pdf")
-                    or re.search(r"(?:/pdf|/pdfft|blobtype=pdf|pdf=render)(?:[/?#]|$)", lowered)):
+                    or re.search(r"(?:/pdf|/pdfft|blobtype=pdf|pdf=render)(?:[/?#]|$)", lowered)
+                    # 机构库/数据仓库的常见下载形态：DSpace bitstream、Pure /files/、
+                    # Worktribe /download、Zenodo ?download=1。
+                    or "/bitstream/" in lowered
+                    or re.search(r"/files/[^?#]+\.pdf", lowered)
+                    or re.search(r"(?:[?&]download=1|/download(?:[/?#]|$))", lowered)):
                 self.body_links.append(href)
 
 
@@ -164,6 +170,7 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
             pass
         return {"full_text_status": "existing_file_mismatch"}
     errors: set[int] = set()
+    transport_errors: list[str] = []
     attempted: set[str] = set()
     challenge_seen = False
     oa_status = "unknown"
@@ -175,47 +182,74 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
         if url and urlsplit(url).scheme == "https" and url not in oa_candidate_urls:
             oa_candidate_urls.append(url)
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=20, headers=_HTTP_HEADERS) as client:
+    def _site_download_link(base: str, link: str) -> str:
+        """Zenodo 的文件页需要 ?download=1 才会返回文件本体。"""
+        resolved = urljoin(base, link)
+        if "zenodo.org" in (urlsplit(resolved).hostname or "") and "/files/" in resolved and "download=1" not in resolved:
+            return resolved + ("&" if "?" in resolved else "?") + "download=1"
+        return resolved
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(20, connect=15),
+                                 headers=_HTTP_HEADERS) as client:
         async def attempt(url, *, landing=False, depth=0):
             nonlocal challenge_seen
             if not url or url in attempted or urlsplit(url).scheme != "https" or depth > 2:
                 return None
             attempted.add(url)
+            html_page = False
             try:
                 async with client.stream("GET", url) as response:
                     if response.is_error:
                         errors.add(response.status_code)
                         return None
                     attempted.add(str(response.url))
-                    data = bytearray()
                     content_type = response.headers.get("content-type", "").lower()
                     html_page = landing and "html" in content_type
-                    async for block in response.aiter_bytes():
-                        data.extend(block)
-                        if html_page:
-                            if len(data) >= 512_000:
-                                break
-                        elif (len(data) >= 5 and not data.startswith(b"%PDF-")) or len(data) > MAX_PDF_BYTES:
-                            break
-                if html_page:
-                    html_text = data.decode(response.encoding or "utf-8", errors="replace")
-                    if _looks_like_challenge_html(html_text):
-                        challenge_seen = True
+                    if not html_page and "pdf" not in content_type and "octet-stream" not in content_type:
+                        # 既不是落地页也不是 PDF，直接放弃，避免对错误内容长时间流式读取。
                         return None
-                    parser = ArticlePDFLinks()
-                    parser.feed(html_text)
-                    for redirect_target in parser.redirects[:2]:
-                        resolved = urljoin(str(response.url), redirect_target)
-                        if found := await attempt(resolved, landing=True, depth=depth + 1):
-                            return found
-                    for link in dict.fromkeys(parser.links + parser.body_links[:4]):
-                        if link and (found := await attempt(urljoin(str(response.url), link), depth=depth + 1)):
-                            return found
-                    return None
-                if len(data) <= MAX_PDF_BYTES and save_verified_pdf(bytes(data), title, doi, destination):
-                    return {"full_text_status": "verified", "pdf_path": str(destination),
-                            "full_text_url": str(response.url), "verification_basis": "first_page_title_or_doi"}
-            except (httpx.HTTPError, pymupdf.FileDataError, RuntimeError, IndexError):
+                    # 落地页 75 秒足够；PDF 可能是几十 MB 的慢链路（如 arXiv），给足预算，
+                    # 真正的停滞由 httpx 的分块读超时（20 秒）兜住。
+                    budget = 90 if html_page else 300
+                    data = bytearray()
+                    started = time.monotonic()
+                    async with asyncio.timeout(budget):
+                        async for block in response.aiter_bytes():
+                            data.extend(block)
+                            if html_page:
+                                if len(data) >= 512_000:
+                                    break
+                            elif (len(data) >= 5 and not data.startswith(b"%PDF-")) or len(data) > MAX_PDF_BYTES:
+                                break
+                            # 慢链路看门狗：25 秒内不足 128KB（<5KB/s）就放弃，别把整条流水线拖住。
+                            if not html_page and len(data) < 128_000 and time.monotonic() - started > 25:
+                                transport_errors.append(
+                                    f"SlowLink: {(urlsplit(url).hostname or url)} 25 秒内仅收到 {len(data) // 1024}KB")
+                                return None
+                    if html_page:
+                        html_text = data.decode(response.encoding or "utf-8", errors="replace")
+                        if _looks_like_challenge_html(html_text):
+                            challenge_seen = True
+                            return None
+                        parser = ArticlePDFLinks()
+                        parser.feed(html_text)
+                        for redirect_target in parser.redirects[:2]:
+                            resolved = urljoin(str(response.url), redirect_target)
+                            if found := await attempt(resolved, landing=True, depth=depth + 1):
+                                return found
+                        for link in dict.fromkeys(parser.links + parser.body_links[:4]):
+                            if link and (found := await attempt(_site_download_link(str(response.url), link), depth=depth + 1)):
+                                return found
+                        return None
+                    if len(data) <= MAX_PDF_BYTES and save_verified_pdf(bytes(data), title, doi, destination):
+                        return {"full_text_status": "verified", "pdf_path": str(destination),
+                                "full_text_url": str(response.url), "verification_basis": "first_page_title_or_doi"}
+            except (httpx.HTTPError, pymupdf.FileDataError, RuntimeError, IndexError) as error:
+                transport_errors.append(f"{type(error).__name__}: {str(error)[:100]}")
+                return None
+            except TimeoutError:
+                budget_note = "90" if html_page else "300"
+                transport_errors.append(f"Timeout: {(urlsplit(url).hostname or url)} 超过 {budget_note} 秒")
                 return None
 
         result = await attempt(publisher_url, landing=True)
@@ -316,18 +350,22 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                 pass
         else:
             oa_lookup = "doi_missing"
-    classification = (
-        "bot_challenge_blocked" if challenge_seen
-        else "oa_unresolved" if (is_oa or oa_candidate_urls)
-        else "paywall_or_no_access"
-    )
+    if is_oa or oa_candidate_urls:
+        # 有明确开放获取候选但没下到，单独归类，避免被更早的出版社拦截掩盖。
+        classification = "oa_download_failed"
+    elif challenge_seen:
+        classification = "bot_challenge_blocked"
+    else:
+        classification = "paywall_or_no_access"
     return {
         "full_text_status": "authorized_pdf_unavailable",
         "access_classification": classification,
+        "bot_challenge_encountered": challenge_seen,
         "oa_status": oa_status,
         "pmcid": pmcid,
         "oa_candidate_urls": oa_candidate_urls[:6],
         "http_statuses": sorted(errors),
+        "transport_errors": transport_errors[:6],
         "open_access_lookup": oa_lookup,
         "attempted_urls": sorted(attempted),
     }
@@ -411,52 +449,105 @@ async def save_pdf(page, record, destination, doi):
         return await resolve_full_text(record["title"], str(destination), doi)
     attempts = []
     tried = set()
+    challenged_hosts: set[str] = set()
     challenge_blocked = False
 
+    async def read_body(response, attempt):
+        try:
+            return await asyncio.wait_for(response.body(), timeout=45)
+        except (TimeoutError, asyncio.TimeoutError):
+            attempt["result"] = "read_timeout"
+            return None
+
+    async def http_pdf(url, attempt):
+        """慢链路兜底：直接用 httpx 流式取 PDF，避免浏览器请求管道整段卡死。"""
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(20, connect=15),
+                                         headers=_HTTP_HEADERS) as client:
+                async with asyncio.timeout(300):
+                    async with client.stream("GET", url) as response:
+                        if response.is_error:
+                            return None
+                        media = response.headers.get("content-type", "").lower()
+                        if "pdf" not in media and "octet-stream" not in media:
+                            return None
+                        data = bytearray()
+                        started = time.monotonic()
+                        async for block in response.aiter_bytes():
+                            data.extend(block)
+                            if len(data) > MAX_PDF_BYTES:
+                                return None
+                            if len(data) < 128_000 and time.monotonic() - started > 25:
+                                attempt["error"] = "SlowLink"
+                                return None
+                        if save_verified_pdf(bytes(data), record["title"], doi, destination):
+                            attempt["result"] = "verified"
+                            return {"full_text_status": "verified", "pdf_path": str(destination),
+                                    "full_text_url": str(response.url), "publisher_attempts": attempts}
+        except (httpx.HTTPError, TimeoutError, asyncio.TimeoutError) as error:
+            attempt["error"] = type(error).__name__
+        return None
+
     async def fetch(url, referer):
-        if url in tried:
+        host = urlsplit(url).hostname or ""
+        if url in tried or host in challenged_hosts:
             return None, None
         tried.add(url)
-        attempt = {"host": urlsplit(url).hostname}
+        attempt = {"host": host}
         attempts.append(attempt)
         try:
-            response = await page.request.get(url, headers={"Referer": referer}, timeout=12000)
-            try:
-                tried.add(response.url)
-                attempt.update(http_status=response.status, host=urlsplit(response.url).hostname)
-                if not response.ok:
-                    attempt["result"] = "http_error"
-                    return None, None
-                media = response.headers.get("content-type", "").lower()
-                disposition = response.headers.get("content-disposition", "").lower()
-                size = response.headers.get("content-length", "")
-                if ("pdf" in media or "octet-stream" in media or ".pdf" in disposition):
-                    if size.isdigit() and int(size) > MAX_PDF_BYTES:
-                        attempt["result"] = "file_too_large"
-                        return None, None
-                    data = await response.body()
-                    if len(data) <= MAX_PDF_BYTES and save_verified_pdf(data, record["title"], doi, destination):
-                        attempt["result"] = "verified"
-                        return {"full_text_status": "verified", "pdf_path": str(destination),
-                                "full_text_url": response.url, "publisher_attempts": attempts}, None
-                    attempt["result"] = "pdf_identity_unverified"
-                    return None, None
-                attempt["result"] = "article_page_without_pdf"
-                return None, response.url if "html" in media else None
-            finally:
-                await response.dispose()
-        except (BrowserError, pymupdf.FileDataError, RuntimeError, IndexError):
+            response = await page.request.get(url, headers={"Referer": referer}, timeout=25000)
+        except (BrowserError, RuntimeError) as error:
             attempt["result"] = "request_failed"
+            attempt["error"] = type(error).__name__
             return None, None
+        try:
+            tried.add(response.url)
+            final_host = urlsplit(response.url).hostname or host
+            attempt.update(http_status=response.status, host=final_host)
+            if not response.ok:
+                attempt["result"] = "http_error"
+                # 401/403/429 多半是 HTTP 指纹拦截，交给真实浏览器标签页再试一次。
+                if response.status in (401, 403, 429):
+                    return None, response.url
+                return None, None
+            media = response.headers.get("content-type", "").lower()
+            disposition = response.headers.get("content-disposition", "").lower()
+            size = response.headers.get("content-length", "")
+            if ("pdf" in media or "octet-stream" in media or ".pdf" in disposition):
+                if size.isdigit() and int(size) > MAX_PDF_BYTES:
+                    attempt["result"] = "file_too_large"
+                    return None, None
+                data = await read_body(response, attempt)
+                if data is None:
+                    # 慢链路：换 httpx 流式重试一次。
+                    if found := await http_pdf(response.url, attempt):
+                        return found, None
+                    attempt["result"] = attempt.get("result") or "read_failed"
+                    return None, None
+                if len(data) <= MAX_PDF_BYTES and save_verified_pdf(data, record["title"], doi, destination):
+                    attempt["result"] = "verified"
+                    return {"full_text_status": "verified", "pdf_path": str(destination),
+                            "full_text_url": response.url, "publisher_attempts": attempts}, None
+                attempt["result"] = "pdf_identity_unverified"
+                return None, None
+            attempt["result"] = "article_page_without_pdf"
+            return None, response.url if "html" in media else None
+        finally:
+            await response.dispose()
 
     async def inspect_in_tab(article_url, referer):
         nonlocal challenge_blocked
+        host = urlsplit(article_url).hostname or ""
+        if host in challenged_hosts:
+            return None
         tab = await background_page(page.context)
         try:
             await tab.goto(article_url, referer=referer, wait_until="domcontentloaded", timeout=15000)
             await _wait_if_redirector(tab)
             if await _is_challenge_page(tab):
                 challenge_blocked = True
+                challenged_hosts.add(urlsplit(tab.url).hostname or host)
                 attempts.append({"host": urlsplit(tab.url).hostname, "result": "bot_challenge_blocked"})
                 return None
             for pdf_url in (await article_links(tab, publisher=True))[:4]:
@@ -511,8 +602,11 @@ async def save_pdf(page, record, destination, doi):
             if landing_url and urlsplit(landing_url).scheme == "https":
                 if found := await inspect_in_tab(landing_url, page.url):
                     return found
-        if challenge_blocked and result.get("access_classification") != "bot_challenge_blocked":
-            result["access_classification"] = "bot_challenge_blocked"
+        if challenge_blocked:
+            result["bot_challenge_encountered"] = True
+            # 已有开放获取候选时保留 oa_download_failed，别被出版社的人机校验结论掩盖。
+            if not result.get("oa_candidate_urls"):
+                result["access_classification"] = "bot_challenge_blocked"
     result["publisher_attempts"] = attempts
     return result
 
