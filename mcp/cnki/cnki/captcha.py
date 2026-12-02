@@ -90,7 +90,11 @@ def _decode_data_url(src: str) -> Image.Image | None:
 
 
 def _match_scores(background: Image.Image, piece: Image.Image) -> list[tuple[float, int]]:
-    """返回按代价升序排列的 (代价, 横坐标) 列表。"""
+    """返回按代价升序排列的 (代价, 横坐标) 列表。
+
+    浏览器里 ``.verify-sub-block img`` 显示的就是缺口位置的拼图块（纵向已对齐），
+    所以这里只在 y=0 处横向滑动即可。
+    """
     bg = np.asarray(background.convert("RGB")).astype(np.float32)
     pa = np.asarray(piece.convert("RGBA")).astype(np.float32)
     rgb, alpha = pa[..., :3], pa[..., 3]

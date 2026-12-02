@@ -59,14 +59,18 @@ PDF_DIR = os.getenv("PDF_DIR", str(Path(__file__).resolve().parent / "downloads"
 
 @mcp.tool()
 @guard_operation
-async def cnki_login_status() -> dict:
+async def cnki_login_status(probe: Optional[bool] = None, captcha_wait: int = 0) -> dict:
     """
     检查当前 CNKI 登录状态。
 
-    返回 {"logged_in": bool, "detail": str}。
+    轻量优先：先读本地 Cookie（毫秒级返回）；未命中时默认做一次 8 秒超时的
+    首页探测，不再为空转近两分钟。`probe=false` 只看 Cookie，`probe=true` 强制探测。
+
+    Returns:
+        {"logged_in": bool, "detail": str, "probe": "cookie"|"cookie_file"|"none"|"page"}
     若未登录，请调用 cnki_open_login_page 完成机构登录。
     """
-    return await check_login_status()
+    return await check_login_status(probe=probe)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -153,10 +157,11 @@ async def cnki_open_login_page(wait_seconds: int = DEFAULT_WAIT) -> dict:
 
 @mcp.tool()
 async def cnki_resume_after_verification(continue_once: bool = False) -> dict:
-    """Only call after the user explicitly requests resumption of paused CNKI access.
+    """Optional: clear a pending CNKI verification pause right now.
 
-    Reads an existing verification tab, if available, without opening or
-    refreshing any page. Retry the interrupted request separately on success.
+    Pauses now expire on their own (short cooldown, escalating only on repeated
+    challenges), so this tool is no longer required for normal continuation.
+    Call it only when the user explicitly asks to resume immediately.
     """
     return await resume_after_verification(continue_once)
 
@@ -624,7 +629,25 @@ async def cnki_apply_metadata_updates(
 # ─────────────────────────────────────────────────────────────
 
 def main() -> None:
-    """控制台入口（pip 安装后 `cnki-mcp` 命令调用）。"""
+    """控制台入口（pip 安装后 `cnki-mcp` 命令调用）。
+
+    `python server.py --http 8848` 以常驻 streamable-HTTP 方式运行，并把端点写入
+    `~/.paper-search-plus/resident.json`；沙箱/隐藏桌面里的 workflow.py 会自动附着，
+    不再另起一个弹不出窗口、还抢占 PROFILE_DIR 的浏览器进程。
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(description="CNKI MCP server")
+    parser.add_argument("--http", nargs="?", const=8848, type=int,
+                        help="以常驻 HTTP 服务运行（默认端口 8848）")
+    parser.add_argument("--port", type=int, default=0, help="常驻服务的端口")
+    parser.add_argument("--host", default="127.0.0.1", help="常驻服务的监听地址")
+    args = parser.parse_args()
+    port = args.port or args.http
+    if port:
+        from cnki.resident import run_http
+        run_http(mcp, "cnki-local", port, args.host)
+        return
     mcp.run(transport="stdio")
 
 

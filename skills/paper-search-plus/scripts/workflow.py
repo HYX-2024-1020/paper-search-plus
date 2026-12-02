@@ -3,15 +3,32 @@
 import argparse
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
 
-from provider import INTERACTIVE_WAIT, PAUSED, SKILL, connect, finish_cnki_login, incomplete_sources, invoke, retry_after, wait_for_cnki_verification, write_report
+from provider import (CNKI_CAPTCHA_WAIT, INTERACTIVE_WAIT, PAUSED, SKILL, connect,
+                      finish_cnki_login, incomplete_sources, invoke, resident_endpoint,
+                      retry_after, wait_for_cnki_verification, write_report)
 
 SUCCESS = {"ok", "partial", "zero_hits"}
+
+
+def hidden_desktop_blocker():
+    """非交互隐藏桌面下，知网验证窗口无法显示；返回桌面名，否则返回 None。"""
+    try:
+        from cnki.foreground import current_desktop_name, is_interactive_desktop
+    except Exception:  # noqa: BLE001 - 没有安装知网包时不影响 WoS 流程
+        return None
+    if is_interactive_desktop():
+        return None
+    if resident_endpoint("cnki-local"):
+        # 常驻服务在交互桌面里运行，浏览器窗口由它负责。
+        return None
+    return current_desktop_name() or "hidden"
 
 
 def read_json(path):
@@ -29,6 +46,21 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
     query_states = state.setdefault("queries", {})
     details = state.setdefault("details", {})
     state.pop("error", None)
+    state.pop("environment", None)
+    if name == "cnki":
+        desktop = hidden_desktop_blocker()
+        if desktop:
+            message = (
+                f"当前进程运行在非交互隐藏桌面（{desktop}），知网验证窗口无法显示在屏幕上，"
+                "本次跳过知网检索。请在交互桌面用宿主的 cnki-local 工具完成检索/验证，"
+                "或先在交互桌面启动常驻服务（python mcp/cnki/server.py --http 8848）后重跑。"
+            )
+            state["error"] = message
+            state["environment"] = {"status": "non_interactive_desktop", "desktop_name": desktop,
+                                    "message": message}
+            save()
+            print(message, file=sys.stderr, flush=True)
+            return
     async with connect(spec["server"], project, config_path) as client:
         verification_offered = False
 
@@ -75,7 +107,8 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
                     save()
                     continue
             params = dict(query["parameters"])
-            params.setdefault("captcha_wait" if name == "cnki" else "login_wait", INTERACTIVE_WAIT)
+            params.setdefault("captcha_wait" if name == "cnki" else "login_wait",
+                              CNKI_CAPTCHA_WAIT if name == "cnki" else INTERACTIVE_WAIT)
             print(f"{name} {query_id}", file=sys.stderr, flush=True)
             result = await run("search", params)
             status = result.get("status")
@@ -95,7 +128,8 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
                     print("cnki 已处于跨进程暂停态，跳过知网并继续其他来源。", file=sys.stderr, flush=True)
                 return
 
-        if name != "cnki" or not plan.get("details_limit"):
+        limit = int(plan.get("details_limit") or 0)
+        if name != "cnki" or limit <= 0:
             return
         if not retry_blocked and any(d.get("state") == "blocked" for d in details.values()):
             return
@@ -103,13 +137,21 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
         settle = float(os.environ.get("PSP_DETAILS_SETTLE", "8"))
         if settle > 0 and query_states:
             await asyncio.sleep(settle)
+        # 列表页已有题名/作者/期刊/年份/被引和详情链接，足够初筛；详情只做少量补充。
+        cap = int(os.environ.get("PSP_CNKI_DETAILS_MAX", "12"))
+        if limit > cap:
+            print(f"知网详情上限 {limit} 收敛到 {cap}（PSP_CNKI_DETAILS_MAX）；"
+                  "精选后再按需拉详情可显著降低风控。", file=sys.stderr, flush=True)
+            limit = cap
+        detail_interval = float(os.environ.get("PSP_DETAILS_INTERVAL", "5"))
         distinct = {}
         for entry in query_states.values():
             for paper in entry.get("result", {}).get("papers", []):
                 if paper.get("url"):
                     key = (re.sub(r"\W", "", paper["title"].casefold()), paper.get("year", ""))
                     distinct.setdefault(key, {}).setdefault(paper["url"], paper)
-        for variants in list(distinct.values())[:plan["details_limit"]]:
+        fetched = 0
+        for variants in list(distinct.values())[:limit]:
             url = next((url for url in variants if details.get(url, {}).get("state") == "complete"),
                        next(iter(variants)))
             listed_year = variants[url].get("year")
@@ -118,7 +160,10 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
                 continue
             if prior.get("retry_at") and datetime.now(timezone.utc) < datetime.fromisoformat(prior["retry_at"]):
                 return
-            result = await run("details", {"detail_url": url, "captcha_wait": INTERACTIVE_WAIT})
+            if fetched and detail_interval > 0:
+                await asyncio.sleep(detail_interval)
+            fetched += 1
+            result = await run("details", {"detail_url": url, "captcha_wait": CNKI_CAPTCHA_WAIT})
             status = result.get("status")
             phase = ("pending" if status in PAUSED else "complete" if status == "ok"
                      else "blocked" if status == "access_denied" else "failed")
@@ -145,6 +190,11 @@ async def search(plan, report, project, config_path, providers, save, retry_bloc
                     or new.get("details_limit", 0) < old.get("details_limit", 0)):
                 raise ValueError(f"Append to the existing {name} queries without editing them")
     report["plan"] = plan
+    for name, block in plan["providers"].items():
+        if name == "cnki":
+            # 列表页题录（题名/作者/期刊/年份/被引/详情链接）已足够初筛；
+            # 详情默认不拉，精选用 scaffold-selection --details 按需补少量。
+            block.setdefault("details_limit", 0)
     all_states = report.setdefault("search", {})
     directions = plan.get("directions", [])
     if (not isinstance(directions, list) or any(not isinstance(name, str) or not name.strip() for name in directions)
@@ -344,6 +394,88 @@ def scaffold_selection(report: dict, *, ids: list[str] | None = None, spec: dict
     return output
 
 
+async def enrich_selected_details(draft, providers, project, config_path, limit=None):
+    """只对已精选的知网记录按需拉详情，砍掉检索阶段的批量详情页访问。"""
+    spec = providers.get("cnki") or {}
+    if spec.get("status") != "connected":
+        return {"status": "skipped", "reason": "cnki_unavailable"}
+    registry = spec["operations"]
+    urls = []
+    for record in draft.get("selected", []):
+        url = (record.get("database_urls") or {}).get("cnki")
+        if url and url not in urls:
+            urls.append(url)
+    cap = limit or int(os.environ.get("PSP_CNKI_DETAILS_MAX", "12"))
+    urls = urls[:cap]
+    if not urls:
+        return {"status": "skipped", "reason": "no_cnki_records"}
+    desktop = hidden_desktop_blocker()
+    if desktop:
+        return {"status": "non_interactive_desktop", "desktop_name": desktop,
+                "message": "隐藏桌面无法完成知网验证，请改用宿主的 cnki-local 工具。"}
+    interval = float(os.environ.get("PSP_DETAILS_INTERVAL", "5"))
+    enriched, failed = [], []
+
+    async def call_cnki(operation, payload):
+        return await invoke(client, registry, operation, payload)
+
+    async with connect(spec["server"], project, config_path) as client:
+        for index, url in enumerate(urls):
+            if index and interval > 0:
+                await asyncio.sleep(interval)
+            result = await invoke(client, registry, "details",
+                                  {"detail_url": url, "captcha_wait": CNKI_CAPTCHA_WAIT})
+            if result.get("verification_required") and result.get("verification_window_opened"):
+                if await wait_for_cnki_verification(result, call_cnki):
+                    result = await invoke(client, registry, "details",
+                                          {"detail_url": url, "captcha_wait": CNKI_CAPTCHA_WAIT})
+            if result.get("status") != "ok":
+                failed.append({"url": url, "status": result.get("status") or "unknown"})
+                continue
+            for record in draft.get("selected", []):
+                if (record.get("database_urls") or {}).get("cnki") != url:
+                    continue
+                for key, target in (("doi", "doi"), ("abstract", "abstract"), ("volume", "volume"),
+                                    ("issue", "issue"), ("pages", "pages"),
+                                    ("article_number", "article_number"), ("date", "publication_date")):
+                    value = result.get(key)
+                    if value and not record.get(target):
+                        record[target] = value
+                enriched.append(url)
+                break
+    return {"status": "ok" if enriched else ("partial" if failed else "skipped"),
+            "requested": len(urls), "enriched": len(enriched), "failed": failed}
+
+
+def installation_warning() -> str | None:
+    """比对构建戳，提示「仓库已更新但安装目录没同步」——这是旧版脚本继续运行的根因。"""
+    manifest_path = SKILL / "SKILL_BUILD.json"
+    if (SKILL.parents[1] / "mcp" / "cnki" / "server.py").is_file():
+        # 在仓库检出里直接运行（开发态）：没有构建戳是正常的。
+        return None
+    if not manifest_path.is_file():
+        return ("本地 Skill 缺少 SKILL_BUILD.json（可能是手工复制的旧副本）。"
+                "请在仓库根目录运行 python -X utf8 scripts/sync_skill.py 同步后再跑。")
+    try:
+        recorded = (json.loads(manifest_path.read_text(encoding="utf-8")).get("files") or {})
+    except (OSError, ValueError):
+        return "SKILL_BUILD.json 无法解析，请重新运行 python -X utf8 scripts/sync_skill.py。"
+    drift = []
+    for rel, expected in recorded.items():
+        try:
+            actual = hashlib.sha256((SKILL / rel).read_bytes()).hexdigest()
+        except OSError:
+            drift.append(rel)
+            continue
+        if actual != expected:
+            drift.append(rel)
+    if drift:
+        sample = "、".join(drift[:3]) + ("…" if len(drift) > 3 else "")
+        return (f"本地 Skill 有 {len(drift)} 个文件与构建记录不一致（{sample}）："
+                "多半是仓库已更新但安装目录未同步；运行 python -X utf8 scripts/sync_skill.py 后再跑。")
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("search", "deliver", "archive", "scaffold-selection"))
@@ -351,12 +483,16 @@ def main():
     parser.add_argument("--report", required=True, type=Path, help="Path to search-report.json")
     parser.add_argument("--output", type=Path, help="Optional output path for scaffold-selection JSON")
     parser.add_argument("--ids", help="Comma-separated accessions, DOIs, or database URLs for scaffold-selection")
+    parser.add_argument("--details", action="store_true",
+                        help="Fetch CNKI details only for the selected records (scaffold-selection)")
     configuration = parser.add_mutually_exclusive_group()
     configuration.add_argument("--project", type=Path, help="Optional Codex project overriding MCP configuration")
     configuration.add_argument("--mcp-config", type=Path, help="Explicit stdio MCP JSON or TOML configuration")
     parser.add_argument("--retry-missing", action="store_true", help="Try previously unavailable full texts again")
     parser.add_argument("--retry-blocked", action="store_true", help="Resume a previously denied search after access is restored")
     args = parser.parse_args()
+    if warning := installation_warning():
+        print(warning, file=sys.stderr, flush=True)
     path = args.report.resolve()
 
     if args.stage == "scaffold-selection":
@@ -366,13 +502,21 @@ def main():
         spec = read_json(args.input) if args.input else {}
         ids = [item.strip() for item in (args.ids or "").split(",") if item.strip()]
         draft = scaffold_selection(report, ids=ids or None, spec=spec)
+        details_summary = None
+        if args.details:
+            details_summary = asyncio.run(enrich_selected_details(
+                draft, read_json(SKILL / "providers.json"), args.project, args.mcp_config))
+            print(json.dumps({"stage": "details", **details_summary}, ensure_ascii=False),
+                  file=sys.stderr, flush=True)
         rendered = json.dumps(draft, ensure_ascii=False, indent=2) + "\n"
         if args.output:
             from workflow_delivery import text_file
             out_path = args.output.resolve()
             text_file(out_path, rendered)
             print(json.dumps({"stage": "scaffold-selection", "output": str(out_path),
-                              "selected_count": len(draft["selected"])}, ensure_ascii=False))
+                              "selected_count": len(draft["selected"]),
+                              **({"details": details_summary} if details_summary else {})},
+                             ensure_ascii=False))
         else:
             print(rendered, end="")
         return

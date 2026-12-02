@@ -16,6 +16,14 @@ from cnki.foreground import background_page
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 MAX_PDF_BYTES = 100 * 1024 * 1024
+# Windows 默认 MAX_PATH 为 260 字符。题名可能长达数百字符，而工作目录本身也常常很深
+# （实测 114 字符目录 + 124 字符题名 + "[WOS-...].ris" 直接报 FileNotFoundError）。
+# 这里统一按「完整目标路径」倒推文件名预算，既保留可辨认的题名开头，也留出 .part /
+# 临时文件后缀的余量。
+MAX_PATH_CHARS = int(os.getenv("PSP_MAX_PATH_CHARS", "230"))
+TITLE_CHARS = int(os.getenv("PSP_TITLE_CHARS", "90"))
+MIN_TITLE_CHARS = 24
+_LEGACY_TITLE_BYTES = 150
 _HTTP_HEADERS = {
     "Accept": "application/pdf, text/html;q=0.9, application/xhtml+xml;q=0.8, */*;q=0.5",
     "User-Agent": "paper-search-plus/1.1 (academic literature retrieval; +https://github.com/HYX-2024-1020/paper-search-plus)",
@@ -44,29 +52,119 @@ def _parse_meta_refresh_url(content: str | None) -> str | None:
     return match.group(1).strip() if match else None
 
 
-def delivery_stem(title: str, doi: str | None = None, accession: str | None = None) -> str:
+def _clean_title(title: str) -> str:
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', ' ', title)
+    return ' '.join(safe.split()).strip(' .')
+
+
+def _record_identifier(title: str, doi: str | None, accession: str | None) -> str:
+    if accession:
+        return re.sub(r'[^A-Za-z0-9-]', '-', accession)
+    identity = doi.strip().casefold() if doi else title.strip()
+    return hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
+
+
+def _fit_title(title: str, limit: int) -> str:
+    """按字符截断题名，尽量停在词或标点边界上，避免半截单词。"""
+    if limit <= 0:
+        return ""
+    if len(title) <= limit:
+        return title
+    cut = title[:limit]
+    boundary = max(cut.rfind(" "), cut.rfind("，"), cut.rfind("、"), cut.rfind("-"))
+    if boundary >= max(8, limit // 2):
+        cut = cut[:boundary]
+    return cut.strip(' .,;:-_')
+
+
+def _dos_reserved(safe_title: str) -> str:
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\.", safe_title, re.I):
+        return "_" + safe_title
+    return safe_title
+
+
+def delivery_stem(title: str, doi: str | None = None, accession: str | None = None,
+                  *, title_limit: int | None = None) -> str:
     """Keep the title readable and distinguish records whose filenames would collide."""
     if not title.strip():
         raise ValueError("An article title is required")
-    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', ' ', title)
-    safe_title = ' '.join(safe_title.split())
-    safe_title = safe_title.encode('utf-8')[:150].decode('utf-8', errors='ignore').strip(' .')
-    if accession:
-        identifier = re.sub(r'[^A-Za-z0-9-]', '-', accession)
-    else:
-        identity = doi.strip().casefold() if doi else title.strip()
-        identifier = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
-    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\.", safe_title, re.I):
-        safe_title = "_" + safe_title
+    safe_title = _fit_title(_clean_title(title),
+                            TITLE_CHARS if title_limit is None else title_limit)
+    identifier = _record_identifier(title, doi, accession)
+    safe_title = _dos_reserved(safe_title)
     return f"{safe_title} [{identifier}]" if safe_title else identifier
 
 
+def legacy_delivery_stem(title: str, doi: str | None = None, accession: str | None = None) -> str:
+    """旧版命名（UTF-8 150 字节）。续办时用来找回已下载的文件。"""
+    safe_title = _clean_title(title).encode('utf-8')[:_LEGACY_TITLE_BYTES]
+    safe_title = safe_title.decode('utf-8', errors='ignore').strip(' .')
+    identifier = _record_identifier(title, doi, accession)
+    safe_title = _dos_reserved(safe_title)
+    return f"{safe_title} [{identifier}]" if safe_title else identifier
+
+
+def delivery_path(directory, title: str, suffix: str, doi: str | None = None,
+                  accession: str | None = None):
+    """按完整目标路径倒推题名长度，保证 Windows 上不会因 MAX_PATH 丢失文件。"""
+    directory = Path(directory)
+    identifier = _record_identifier(title, doi, accession)
+    # 目录 + 分隔符 + " [" + "]" + 后缀之后的余量才是题名可用的字符数
+    room = (MAX_PATH_CHARS - len(str(directory)) - 1 - len(suffix)
+            - len(identifier) - 3)
+    limit = min(TITLE_CHARS, max(MIN_TITLE_CHARS, room))
+    while limit >= MIN_TITLE_CHARS:
+        candidate = directory / (delivery_stem(title, doi, accession, title_limit=limit) + suffix)
+        if len(str(candidate)) <= MAX_PATH_CHARS:
+            return candidate
+        limit -= 4
+    # 目录本身已接近上限：退化成短标识名，也不要让 os.replace 报 FileNotFoundError。
+    fallback = directory / (identifier + suffix)
+    if len(str(fallback)) <= MAX_PATH_CHARS:
+        return fallback
+    raise ValueError(f"输出目录过深，无法在 {MAX_PATH_CHARS} 字符内生成文件名：{directory}")
+
+
+def _existing_target(directory: Path, title: str, suffix: str,
+                     doi: str | None, accession: str | None = None) -> Path | None:
+    """续办时依次尝试新命名、旧 150 字节命名和更早的反向命名。"""
+    target = delivery_path(directory, title, suffix, doi, accession)
+    if target.exists():
+        return target
+    for stem in (legacy_delivery_stem(title, doi, accession),):
+        legacy = directory / (stem + suffix)
+        if legacy.exists():
+            return legacy
+    if (stem := delivery_stem(title, doi, accession)).endswith("]"):
+        label, identifier = stem[:-1].rsplit(" [", 1)
+        old = directory / (identifier + " " + label + suffix)
+        if old.exists():
+            return old
+    return None
+
+
 class ArticlePDFLinks(HTMLParser):
-    def __init__(self):
+    def __init__(self, base_url: str = ""):
         super().__init__()
         self.links: list[str] = []
         self.redirects: list[str] = []
         self.body_links: list[str] = []
+        # 机构库/出版商页面的正文引文区会混入参考文献里的 PDF（arxiv.org、neurips.cc …），
+        # 跨域链接一律不进下载队列，单独留存备查。
+        self.external_links: list[str] = []
+        self.base_url = base_url or ""
+        self.base_host = (urlsplit(base_url).hostname or "").casefold()
+
+    def _same_site(self, href: str) -> bool:
+        if not self.base_host:
+            return True
+        host = (urlsplit(urljoin(self.base_url, href)).hostname or "").casefold()
+        if not host:
+            return True
+        return (host == self.base_host
+                or host.removeprefix("www.") == self.base_host.removeprefix("www.")
+                or host.endswith("." + self.base_host.removeprefix("www."))
+                or self.base_host.endswith("." + host.removeprefix("www.")))
 
     def handle_starttag(self, tag, attrs):
         fields = {k.lower(): v for k, v in attrs if k}
@@ -88,12 +186,17 @@ class ArticlePDFLinks(HTMLParser):
             lowered = href.lower()
             if (lowered.endswith(".pdf")
                     or re.search(r"(?:/pdf|/pdfft|blobtype=pdf|pdf=render)(?:[/?#]|$)", lowered)
-                    # 机构库/数据仓库的常见下载形态：DSpace bitstream、Pure /files/、
-                    # Worktribe /download、Zenodo ?download=1。
-                    or "/bitstream/" in lowered
+                    # 机构库/数据仓库的常见下载形态：DSpace bitstream（含 /bitstreams/）、
+                    # Pure /files/、Worktribe /download、Zenodo ?download=1。
+                    or re.search(r"/bitstreams?/", lowered)
                     or re.search(r"/files/[^?#]+\.pdf", lowered)
                     or re.search(r"(?:[?&]download=1|/download(?:[/?#]|$))", lowered)):
-                self.body_links.append(href)
+                if self._same_site(href):
+                    self.body_links.append(href)
+                elif resolved := urljoin(self.base_url, href):
+                    # 正文引文区的参考文献 PDF（arxiv.org、neurips.cc 等）不属于本文全文。
+                    if resolved not in self.external_links:
+                        self.external_links.append(resolved)
 
 
 def pdf_destination(title: str, doi: str | None, output_path: str | None,
@@ -104,14 +207,8 @@ def pdf_destination(title: str, doi: str | None, output_path: str | None,
         directory = Path(output_dir)
         if not directory.is_absolute():
             raise ValueError("An absolute output directory is required")
-        stem = delivery_stem(title, doi)
-        target = directory / (stem + ".pdf")
-        if not target.exists() and stem.endswith("]"):
-            label, identifier = stem[:-1].rsplit(" [", 1)
-            old = directory / (identifier + " " + label + ".pdf")
-            if old.is_file():
-                return old
-        return target
+        return _existing_target(directory, title, ".pdf", doi) or delivery_path(
+            directory, title, ".pdf", doi)
     destination = Path(output_path)
     if not destination.is_absolute() or destination.suffix.lower() != ".pdf":
         raise ValueError("An absolute PDF path is required")
@@ -231,12 +328,13 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                         if _looks_like_challenge_html(html_text):
                             challenge_seen = True
                             return None
-                        parser = ArticlePDFLinks()
+                        parser = ArticlePDFLinks(str(response.url))
                         parser.feed(html_text)
                         for redirect_target in parser.redirects[:2]:
                             resolved = urljoin(str(response.url), redirect_target)
                             if found := await attempt(resolved, landing=True, depth=depth + 1):
                                 return found
+                        # citation_pdf_url / 同域 bitstream 优先；跨域参考文献链接不再尝试。
                         for link in dict.fromkeys(parser.links + parser.body_links[:4]):
                             if link and (found := await attempt(_site_download_link(str(response.url), link), depth=depth + 1)):
                                 return found
@@ -376,11 +474,14 @@ async def article_links(page, publisher=False):
         scope = page
         metadata = await page.locator(
             'meta[name="citation_pdf_url" i], link[type="application/pdf"], '
-            'a[href$=".pdf" i], a[href*="/pdfft" i], a[href*="/pdf?" i], a[href$="/pdf" i]'
+            'a[href$=".pdf" i], a[href*="/pdfft" i], a[href*="/pdf?" i], a[href$="/pdf" i], '
+            # DSpace 7（/server/api/core/bitstreams/<uuid>/content）、Pure、Worktribe 等
+            # 机构库的下载形态：链接不一定以 .pdf 结尾。
+            'a[href*="/bitstream" i], a[href*="/download" i], a[href*="download=1" i]'
         ).evaluate_all(
             "tags => tags.map(tag => tag.getAttribute('content') || tag.getAttribute('href'))"
         )
-        pattern = r"\b(?:PDF|Download article|View PDF|Download PDF)\b|下载全文|PDF下载"
+        pattern = r"\b(?:PDF|Download article|View PDF|Download PDF|Download full text)\b|下载全文|PDF下载"
     else:
         # Linked papers elsewhere on the page have their own full-text links.
         scope = page.locator("app-full-record-links")
@@ -444,6 +545,35 @@ async def _wait_if_redirector(tab) -> None:
         pass
 
 
+def _chain_challenged(host: str, challenged_hosts: set[str],
+                      redirect_hosts: dict[str, str]) -> str | None:
+    """沿已观测到的跳转链（如 doi.org → linkinghub → sciencedirect）找被拦截的落点。"""
+    seen: set[str] = set()
+    target = host
+    while (next_host := redirect_hosts.get(target)) and next_host not in seen:
+        seen.add(next_host)
+        target = next_host
+        if target in challenged_hosts:
+            return target
+    return None
+
+
+def _skip_blocked_host(url: str, challenged_hosts: set[str],
+                       redirect_hosts: dict[str, str]) -> tuple[str | None, str]:
+    """同一篇内已知被拦截的入口不再重复访问。
+
+    返回 (跳过原因, 主机)；原因为 None 表示可以继续请求。跳转链可能有多跳，
+    例如 doi.org → linkinghub.elsevier.com → www.sciencedirect.com，
+    只看一跳会漏掉 doi.org 这个入口，导致同一堵墙被撞两次。
+    """
+    host = urlsplit(url).hostname or ""
+    if host in challenged_hosts:
+        return "skipped_challenged_host", host
+    if target := _chain_challenged(host, challenged_hosts, redirect_hosts):
+        return "skipped_challenged_redirect", target
+    return None, host
+
+
 async def save_pdf(page, record, destination, doi):
     if destination.is_file():
         return await resolve_full_text(record["title"], str(destination), doi)
@@ -451,6 +581,9 @@ async def save_pdf(page, record, destination, doi):
     tried = set()
     challenged_hosts: set[str] = set()
     challenge_blocked = False
+    # 同一篇内对同一堵墙只撞一次：记录已解析的落地页、已知的重定向入口→目标映射。
+    inspected: set[str] = set()
+    redirect_hosts: dict[str, str] = {}
 
     async def read_body(response, attempt):
         try:
@@ -490,10 +623,18 @@ async def save_pdf(page, record, destination, doi):
 
     async def fetch(url, referer):
         host = urlsplit(url).hostname or ""
-        if url in tried or host in challenged_hosts:
+        if url in tried:
+            return None, None
+        reason, blocked_host = _skip_blocked_host(url, challenged_hosts, redirect_hosts)
+        if reason:
+            # linkinghub.elsevier.com → www.sciencedirect.com 这类固定跳转已被拦截，
+            # 再次请求只会重复撞同一堵墙并把单篇耗时拖长。
+            tried.add(url)
+            attempts.append({"host": host, "url": url[:160], "result": reason,
+                             "redirect_host": blocked_host})
             return None, None
         tried.add(url)
-        attempt = {"host": host}
+        attempt = {"host": host, "url": url[:160]}
         attempts.append(attempt)
         try:
             response = await page.request.get(url, headers={"Referer": referer}, timeout=25000)
@@ -505,6 +646,11 @@ async def save_pdf(page, record, destination, doi):
             tried.add(response.url)
             final_host = urlsplit(response.url).hostname or host
             attempt.update(http_status=response.status, host=final_host)
+            if final_host != host:
+                redirect_hosts[host] = final_host
+                if final_host in challenged_hosts or _chain_challenged(final_host, challenged_hosts, redirect_hosts):
+                    attempt["result"] = "skipped_challenged_host"
+                    return None, None
             if not response.ok:
                 attempt["result"] = "http_error"
                 # 401/403/429 多半是 HTTP 指纹拦截，交给真实浏览器标签页再试一次。
@@ -538,17 +684,32 @@ async def save_pdf(page, record, destination, doi):
 
     async def inspect_in_tab(article_url, referer):
         nonlocal challenge_blocked
+        key = article_url.split("#", 1)[0]
+        if key in inspected:
+            return None
+        inspected.add(key)
         host = urlsplit(article_url).hostname or ""
-        if host in challenged_hosts:
+        reason, blocked_host = _skip_blocked_host(article_url, challenged_hosts, redirect_hosts)
+        if reason:
+            attempts.append({"host": host, "url": article_url[:160], "result": reason,
+                             "redirect_host": blocked_host})
             return None
         tab = await background_page(page.context)
         try:
             await tab.goto(article_url, referer=referer, wait_until="domcontentloaded", timeout=15000)
             await _wait_if_redirector(tab)
+            final_host = urlsplit(tab.url).hostname or host
+            if final_host != host:
+                redirect_hosts[host] = final_host
+            if final_host in challenged_hosts or _chain_challenged(final_host, challenged_hosts, redirect_hosts):
+                attempts.append({"host": final_host, "url": tab.url[:160],
+                                 "result": "skipped_challenged_host"})
+                return None
             if await _is_challenge_page(tab):
                 challenge_blocked = True
-                challenged_hosts.add(urlsplit(tab.url).hostname or host)
-                attempts.append({"host": urlsplit(tab.url).hostname, "result": "bot_challenge_blocked"})
+                challenged_hosts.add(final_host)
+                attempts.append({"host": final_host, "url": tab.url[:160],
+                                 "result": "bot_challenge_blocked"})
                 return None
             for pdf_url in (await article_links(tab, publisher=True))[:4]:
                 result, _ = await fetch(pdf_url, tab.url)
@@ -588,14 +749,14 @@ async def save_pdf(page, record, destination, doi):
 
     result = await resolve_full_text(record["title"], str(destination), doi)
     if result.get("full_text_status") != "verified":
-        # Try up to 2 untried OA repository/publisher URLs in the authenticated browser context (aborting on challenges).
-        browser_oa_tried = 0
-        for candidate in result.get("oa_candidate_urls") or []:
-            if candidate in tried or urlsplit(candidate).scheme != "https":
-                continue
-            if browser_oa_tried >= 2:
-                break
-            browser_oa_tried += 1
+        # 在已认证的浏览器上下文里再试几个没试过的 OA 候选；被拦过的站点直接跳过，
+        # 机构库落地页优先于出版商 DOI 入口（后者常常只是另一堵 Cloudflare 墙）。
+        candidates = [u for u in (result.get("oa_candidate_urls") or [])
+                      if u and u not in tried and urlsplit(u).scheme == "https"
+                      and (urlsplit(u).hostname or "") not in challenged_hosts]
+        candidates.sort(key=lambda u: (urlsplit(u).hostname or "").startswith(
+            ("www.sciencedirect.com", "doi.org", "www.tandfonline.com", "link.springer.com")))
+        for candidate in candidates[:4]:
             found, landing_url = await fetch(candidate, page.url)
             if found:
                 return found
@@ -631,9 +792,10 @@ async def export_ris(page, record, path):
 async def deliver(page, record, directory, full_text, collection):
     if page.url != record["url"]:
         await page.goto(record["url"], wait_until="domcontentloaded", timeout=35000)
-    stem = delivery_stem(record["title"], accession=record["accession"])
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / (stem + ".ris")
+    path = _existing_target(directory, record["title"], ".ris", None,
+                            record["accession"]) or delivery_path(
+        directory, record["title"], ".ris", accession=record["accession"])
     ris = ""
     try:
         ris = await export_ris(page, record, path)
@@ -649,7 +811,10 @@ async def deliver(page, record, directory, full_text, collection):
                 value = await metadata.get_attribute("content")
                 if value and re.fullmatch(r"10\.\d+/\S+", value.strip()):
                     doi = value.strip()
-        record.update(await save_pdf(page, record, directory / (stem + ".pdf"), doi))
+        pdf_path = _existing_target(directory, record["title"], ".pdf", doi or None,
+                                    record["accession"]) or delivery_path(
+            directory, record["title"], ".pdf", doi, record["accession"])
+        record.update(await save_pdf(page, record, pdf_path, doi))
     if collection and record.get("pdf_path") and record.get("ris_path"):
         from wos_archive import wos_archive
         source_url = record.get("full_text_url") or record["url"]

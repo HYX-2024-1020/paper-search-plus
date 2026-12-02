@@ -8,6 +8,8 @@
 
 `wos_search` 批量导出时，RIS 与 PDF 使用同一文件名主体，由 WoS 记录号和经 Windows 文件名清理的题名组成。分步调用 `resolve_full_text` 或 `reuse_zotero_full_text` 时传绝对 `output_dir`，文件名以原始题名开头，末尾用方括号标出区分同名记录的短标识。兼容已有调用传入绝对 `output_path` 的用法，两个路径参数只传一个。续办可用报告中的既有 `output_path`，文件通过身份核验后直接复用。
 
+文件名按**完整目标路径**倒推预算：题名段默认 ≤ `PSP_TITLE_CHARS`（90）字符，且 `len(绝对路径) ≤ PSP_MAX_PATH_CHARS`（230，为临时文件与 `.part` 留余量），所以 110+ 字符的深目录加 120+ 字符的长英文题名也不会再触发 Windows 260 字符 `MAX_PATH` 的 `FileNotFoundError`；目录越深题名截得越短，但始终保留可辨认的开头 + `[WOS-…]` 标识。旧版 150 字节命名的既有文件在续办时仍会被找回。
+
 例如只读检索时传入以下 JSON。
 
 ```json
@@ -26,7 +28,9 @@ Fielded Search 在 Topic 字段输入 `"RFID" AND "anti-collision"`，Editions �
 
 单 UT 直达详情页的题名优先取 `[data-ta="FullRTa-fullRecordtitle-0"]`，并过滤 `WOS Top Header`、`Web of Science` 等站点壳层文本；DOM 异常时依次回退到 `citation_title`、`document.title`，最后按 DOI 查 OpenAlex 题名。RIS 与 PDF 文件名一律使用核实后的题名。
 
-下载按「浏览器内直取 → 真实标签页找 `citation_pdf_url`/PDF 链接 → DOI 开放来源（OpenAlex / Europe PMC / OSTI）」推进：同一篇内同一 host 触发人机校验后不再重复撞墙；HTML 页返回 401/403/429 时改在真实浏览器标签页里解析 PDF 链接（覆盖 Pure、DSpace、Zenodo 等机构库，Zenodo 自动补 `?download=1`）；arXiv 等大文件给 300 秒预算并用吞吐看门狗提前放弃，失败时记录 `transport_errors`。Cloudflare Turnstile 拦截的站点（ScienceDirect、OUP、Taylor & Francis、部分机构库）即使真实浏览器也被拦，归类 `bot_challenge_blocked`；有 OA 候选但没下到时归类 `oa_download_failed` 并保留 `oa_candidate_urls`。
+下载按「浏览器内直取 → 真实标签页找 `citation_pdf_url`/PDF 链接 → DOI 开放来源（OpenAlex / Europe PMC / OSTI）」推进：同一篇内已触发人机校验的 host 会被记住，落地页跳转链也一并记录（如 `linkinghub.elsevier.com → www.sciencedirect.com`），之后再遇到同一入口直接标 `skipped_challenged_host` / `skipped_challenged_redirect`，不再重复撞同一堵墙。HTML 页返回 401/403/429 时改在真实浏览器标签页里解析 PDF 链接（覆盖 Pure、DSpace、Zenodo 等机构库，Zenodo 自动补 `?download=1`）；机构库落地页只取 `meta[name="citation_pdf_url"]` 与同域下载形态（`/bitstreams?/`、`/files/*.pdf`、`/download`、`?download=1`），正文引文区指向 `arxiv.org`、`neurips.cc` 等跨域参考文献的 PDF 会被收进 `external_links` 而不下载，避免把无关文献当成本文全文、也避免单篇耗时被拉长到数分钟。arXiv 等大文件给 300 秒预算并用吞吐看门狗提前放弃，失败时记录 `transport_errors`。Cloudflare Turnstile 拦截的站点（ScienceDirect、OUP、Taylor & Francis、部分机构库）即使真实浏览器也被拦，归类 `bot_challenge_blocked`；有 OA 候选但没下到时归类 `oa_download_failed` 并保留 `oa_candidate_urls`。
+
+详情页的 `open_access` 先读 `app-full-record-links`、徽章/`data-ta` 元素与标题、侧栏整段文本，再看 `citation_oa` / `dc.rights` 元数据；Gold OA 出版商的徽章偶尔完全不渲染（实测 OUP *Policy and Society* 的 `10.1093/polsoc/puae025`），此时按 DOI 回查 OpenAlex，命中就写入 `open_access: true`、`open_access_labels: ["OpenAlex: gold"]` 与 `oa_status`，避免同一篇在列表页和单 UT 详情页给出相反结论。
 
 WoS 的出版商链接跳转至 MDPI，当前浏览器返回 Access Denied。ProQuest 链接进入 Cloudflare 拦截页。同一篇的 [德乌斯托大学机构库条目](https://deustoteka.deusto.es/items/711c4179-a370-4688-90ed-06b33b03c7ae/full) 标明出版版本和 CC BY 4.0，实取 PDF 28 页，首页题名和 DOI 与 WoS 一致。这次验证了合法开放全文，订阅限定全文仍待实测。
 

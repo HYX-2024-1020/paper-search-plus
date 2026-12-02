@@ -28,6 +28,12 @@ from .verification import (
 
 PDF_DIR = os.getenv("PDF_DIR", str(Path(__file__).resolve().parent.parent / "downloads"))
 
+# 与 skill 侧的 wos_delivery 保持同一套长路径预算：Windows 默认 MAX_PATH=260，
+# 深目录 + 长中文题名会直接让 os.replace 报 FileNotFoundError。
+_MAX_PATH_CHARS = int(os.getenv("PSP_MAX_PATH_CHARS", "230"))
+_TITLE_CHARS = int(os.getenv("PSP_TITLE_CHARS", "90"))
+_MIN_TITLE_CHARS = 24
+
 # 下载按钮选择器（按优先级，2026 实测确认 #pdfDown / #cajDown 可用）
 _DL_BUTTON_SELECTORS = [
     "a#pdfDown",            # PDF下载（首选）
@@ -39,13 +45,20 @@ _DL_BUTTON_SELECTORS = [
     "a[href*='bar.cnki.net/bar/download']",
 ]
 
-def _safe_filename(title: str, suffix: str = ".pdf") -> str:
-    """将论文标题转换为安全文件名（去除特殊字符）。"""
-    name = re.sub(r'[\\/:*?"<>|]', "_", title)
-    name = name.strip().rstrip(".")
-    if len(name) > 120:
-        name = name[:120]
-    return name + suffix
+def _safe_filename(title: str, suffix: str = ".pdf", directory=None) -> str:
+    """将论文标题转换为安全文件名（去除特殊字符），并按完整路径长度截断题名。"""
+    name = re.sub(r'[\\/:*?"<>|]', "_", title).strip().rstrip(".")
+    limit = _TITLE_CHARS
+    if directory is not None:
+        room = _MAX_PATH_CHARS - len(str(directory)) - 1 - len(suffix) - 2
+        limit = min(_TITLE_CHARS, max(_MIN_TITLE_CHARS, room))
+    if len(name) > limit:
+        cut = name[:limit]
+        boundary = max(cut.rfind(" "), cut.rfind("，"), cut.rfind("、"))
+        if boundary >= max(8, limit // 2):
+            cut = cut[:boundary]
+        name = cut.rstrip(" .,;:-_")
+    return (name or "paper") + suffix
 
 
 # ─── 下载按钮查找 ────────────────────────────────────────────
@@ -120,7 +133,8 @@ async def _do_download(page, detail_url: str, title: Optional[str], timeout_ms: 
             "message": f"未找到下载按钮。页面片段: {snippet!r}",
         }
 
-    safe_name = _safe_filename(title or f"paper_{hash(detail_url) % 100_000}", f".{fmt}")
+    safe_name = _safe_filename(title or f"paper_{hash(detail_url) % 100_000}", f".{fmt}",
+                               destination)
     save_path = destination / safe_name
 
     # 使用浏览器本身的下载会话，支持下载按钮打开新标签页。

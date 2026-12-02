@@ -173,8 +173,8 @@ async def get_context() -> BrowserContext:
         if _context.pages:
             await minimize_window(_context.pages[0])
 
-        # 恢复 Cookie
-        if os.getenv("COOKIE_FILE"):
+        # 恢复 Cookie（cnki_save_cookies 写出的文件在没有显式 COOKIE_FILE 时也要生效）
+        if Path(COOKIE_FILE).exists():
             await load_cookies(_context)
 
         # 静默忽略弹窗
@@ -273,9 +273,16 @@ async def _cookie_login_signals(ctx) -> dict:
         cookies = await ctx.cookies()
     except Exception:
         return {"hit": False, "names": [], "org": ""}
+    return _login_signals_from_cookies(cookies)
+
+
+def _login_signals_from_cookies(cookies) -> dict:
+    """根据 Cookie 列表判断机构会话（也用于只读取本地 Cookie 文件的轻量检查）。"""
     now = time.time()
     active_cookies = []
-    for c in cookies:
+    for c in cookies or ():
+        if not isinstance(c, dict):
+            continue
         exp = c.get("expires")
         if isinstance(exp, (int, float)) and exp > 0 and exp < now:
             continue
@@ -297,76 +304,101 @@ async def _cookie_login_signals(ctx) -> dict:
     return {"hit": bool(carsi or markers), "names": carsi + markers, "org": org}
 
 
-async def check_login_status() -> dict:
+def _cookies_from_file() -> list:
+    """离线读取上次保存的 Cookie 文件，避免为一次状态查询启动浏览器。"""
+    if not Path(COOKIE_FILE).exists():
+        return []
+    try:
+        data = json.loads(Path(COOKIE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+async def check_login_status(probe: bool | None = None) -> dict:
     """
     检查 CNKI 机构登录状态（下载权限来自机构登录）。
 
-    多信号判定（2026-10-01 修订）：
-      1) **Cookie**：出现 `_shibsession_*`（CARSI / Shibboleth 校外访问）、
-         `Ecp_session`、`SID_fsso`、`TDC_itoken` 之一 → 判定有机构会话。
-      2) **页面**：访问 `kns.cnki.net` 检索页，若被 302 到 `/verify/home`
-         → 是被**人机验证风控**拦截（与"登没登录"是两回事，需人工过验证）。
-      3) **可见文字**：不再出现「机构登录」→ 已登录（登录后该入口被机构名替换）。
-
-    ⚠️ 原实现只看 `www.cnki.net` 首页有没有「机构登录」入口，
-    对 CARSI / FSSO 这种校外访问登录会**误报未登录**
-    （实测：`last_org` 已是「河南工业大学」、`_shibsession_*` 已写入，
-    但 www 首页顶部仍保留「机构登录」入口）。
+    轻量优先（2026-12 重构）：先只读本地 Cookie（内存上下文或 Cookie 文件），
+    命中机构会话即毫秒级返回，不再为一次状态查询启动浏览器空转近两分钟。
+      - 命中 `_shibsession_*` / `Ecp_session` / `SID_fsso` / `TDC_itoken` /
+        `Ecp_LoginStuts` 等 Cookie → 直接 `logged_in: true`。
+      - `probe=False` → 只看本地 Cookie，未命中返回 `login_state: "cookie_only"`。
+      - `probe=True` 或默认 `probe=None` → 做一次轻量首页探测：单次访问
+        `kns.cnki.net`（8 秒超时、0.8 秒静置），既不自动验证也不等待人工，
+        发现验证页只报 `verification_required`。
 
     返回:
-        {"logged_in": bool, "detail": str, "org": str, "captcha": bool}
-        （org / captcha 为 2026-10-01 新增字段，向后兼容）
+        {"logged_in": bool, "detail": str, "org": str, "captcha": bool,
+         "probe": "cookie" | "cookie_file" | "none" | "page", "elapsed_seconds": float}
     """
-    ctx = await get_context()
-    sig = await _cookie_login_signals(ctx)
+    started = time.monotonic()
+
+    def _elapsed() -> float:
+        return round(time.monotonic() - started, 2)
+
+    context = _context
+    if context is not None and await _context_alive(context):
+        sig = await _cookie_login_signals(context)
+        source = "cookie"
+    else:
+        sig = _login_signals_from_cookies(_cookies_from_file())
+        source = "cookie_file"
     org = sig["org"]
 
+    if sig["hit"]:
+        parts = [f"机构会话 Cookie 命中：{', '.join(sig['names'][:4])}"]
+        if org:
+            parts.append(f"机构 {org}")
+        return {"logged_in": True, "captcha": False, "org": org, "status": "ok",
+                "probe": source, "elapsed_seconds": _elapsed(),
+                "detail": "；".join(parts)}
+
+    if probe is False:
+        return {"logged_in": False, "captcha": False, "org": org,
+                "status": "login_unconfirmed", "probe": "none", "elapsed_seconds": _elapsed(),
+                "detail": "未发现机构会话 Cookie；如需页面级确认，可传 probe=true 做一次轻量首页探测。"}
+
+    ctx = await get_context()
     page = await background_page(ctx)
     verification = False
+    goto_err = ""
     try:
-        goto_err = ""
         try:
-            # 使用正常检索首页而非无参数结果页 defaultresult/index，避免诱发知网误判风控 302 跳转
             await page.goto("https://kns.cnki.net/kns8s/",
-                            wait_until="domcontentloaded", timeout=25_000)
+                            wait_until="domcontentloaded", timeout=8_000)
         except Exception as e:  # noqa: BLE001
             goto_err = f"{type(e).__name__}: {e}"
-        from .verification import pause_if_active, verification_result, verification_url
+        from .verification import active, verification_url
         if not verification_url(page.url or ""):
-            await asyncio.sleep(2.0)
-
-        verification = await pause_if_active(page)
+            await asyncio.sleep(0.8)
+        verification = verification_url(page.url or "") or await active(page)
         if verification:
-            result = verification_result()
-            return {**result, "org": org, "detail": result["message"]}
-
+            result = {
+                "success": False, "status": "verification_required", "verification_required": True,
+                "captcha": True, "logged_in": False, "org": org, "probe": "page",
+                "already_paused": False, "verification_window_opened": False,
+                "verification_waited": False, "elapsed_seconds": _elapsed(),
+                "message": "知网检索入口返回安全验证页；登录态无法在轻量探测中确认，"
+                           "检索/下载时会自动尝试通过或提示人工验证。",
+            }
+            result["detail"] = result["message"]
+            return result
         try:
             body = await page.evaluate("document.body.innerText") or ""
         except Exception:
             body = ""
-
         login_entry = any(t in body for t in _LOGGED_OUT_TEXTS)
-
-        # ① Cookie 强信号优先
-        if sig["hit"]:
-            parts = [f"机构会话 Cookie 命中：{', '.join(sig['names'][:4])}"]
-            if org:
-                parts.append(f"机构 {org}")
-            if login_entry:
-                parts.append("页面仍有「机构登录」入口（CARSI 登录常态，不影响下载）")
-            return {"logged_in": True, "captcha": False, "org": org,
-                    "detail": "；".join(parts)}
-
-        # ② 无 Cookie 信号，再看页面
         if login_entry:
-            return {"logged_in": False, "captcha": False, "org": org,
+            return {"logged_in": False, "captcha": False, "org": org, "status": "login_required",
+                    "probe": "page", "elapsed_seconds": _elapsed(),
                     "detail": "顶部仍有'机构登录'入口，且无机构会话 Cookie，未登录"}
-
         if goto_err:
-            return {"logged_in": False, "captcha": False, "org": org,
+            return {"logged_in": False, "captcha": False, "org": org, "status": "page_unavailable",
+                    "probe": "page", "elapsed_seconds": _elapsed(),
                     "detail": f"页面无法访问且无会话 Cookie：{goto_err}"}
-
-        return {"logged_in": True, "captcha": False, "org": org,
+        return {"logged_in": True, "captcha": False, "org": org, "status": "ok",
+                "probe": "page", "elapsed_seconds": _elapsed(),
                 "detail": "页面无「机构登录」入口，已机构登录"}
     finally:
         if not verification and not page.is_closed():
