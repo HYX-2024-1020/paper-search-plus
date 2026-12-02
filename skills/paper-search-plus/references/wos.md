@@ -24,6 +24,10 @@ Fielded Search 在 Topic 字段输入 `"RFID" AND "anti-collision"`，Editions �
 
 ## 全文
 
+单 UT 直达详情页的题名优先取 `[data-ta="FullRTa-fullRecordtitle-0"]`，并过滤 `WOS Top Header`、`Web of Science` 等站点壳层文本；DOM 异常时依次回退到 `citation_title`、`document.title`，最后按 DOI 查 OpenAlex 题名。RIS 与 PDF 文件名一律使用核实后的题名。
+
+下载按「浏览器内直取 → 真实标签页找 `citation_pdf_url`/PDF 链接 → DOI 开放来源（OpenAlex / Europe PMC / OSTI）」推进：同一篇内同一 host 触发人机校验后不再重复撞墙；HTML 页返回 401/403/429 时改在真实浏览器标签页里解析 PDF 链接（覆盖 Pure、DSpace、Zenodo 等机构库，Zenodo 自动补 `?download=1`）；arXiv 等大文件给 300 秒预算并用吞吐看门狗提前放弃，失败时记录 `transport_errors`。Cloudflare Turnstile 拦截的站点（ScienceDirect、OUP、Taylor & Francis、部分机构库）即使真实浏览器也被拦，归类 `bot_challenge_blocked`；有 OA 候选但没下到时归类 `oa_download_failed` 并保留 `oa_candidate_urls`。
+
 WoS 的出版商链接跳转至 MDPI，当前浏览器返回 Access Denied。ProQuest 链接进入 Cloudflare 拦截页。同一篇的 [德乌斯托大学机构库条目](https://deustoteka.deusto.es/items/711c4179-a370-4688-90ed-06b33b03c7ae/full) 标明出版版本和 CC BY 4.0，实取 PDF 28 页，首页题名和 DOI 与 WoS 一致。这次验证了合法开放全文，订阅限定全文仍待实测。
 
 ## Zotero 归档

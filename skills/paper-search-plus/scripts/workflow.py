@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -52,11 +53,18 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
         # Resume a stopped query before retrying earlier failures or opening a new search.
         queries = sorted(plan["queries"], key=lambda q: query_states.get(q["id"], {}).get("state")
                          not in {"pending", "blocked"})
+        # 同一库连续检索之间留间隔：短时间密集检索会把知网风控从滑块升级为
+        # 点选文字验证（clickWord），一旦触发整段知网链路都要人工恢复。
+        interval = float(os.environ.get("PSP_QUERY_INTERVAL", "6" if name == "cnki" else "0"))
+        first_query = True
         for query in queries:
             query_id = query["id"]
             prior = query_states.get(query_id, {})
             if prior.get("state") in {"complete", "skipped"}:
                 continue
+            if not first_query and interval > 0:
+                await asyncio.sleep(interval)
+            first_query = False
             if prior.get("retry_at") and datetime.now(timezone.utc) < datetime.fromisoformat(prior["retry_at"]):
                 return
             if parent := query.get("fallback_for"):
@@ -91,6 +99,10 @@ async def search_provider(name, spec, project, config_path, plan, state, save, r
             return
         if not retry_blocked and any(d.get("state") == "blocked" for d in details.values()):
             return
+        # 检索批次刚打完就拉详情最容易触发风控，先冷却再进入详情阶段。
+        settle = float(os.environ.get("PSP_DETAILS_SETTLE", "8"))
+        if settle > 0 and query_states:
+            await asyncio.sleep(settle)
         distinct = {}
         for entry in query_states.values():
             for paper in entry.get("result", {}).get("papers", []):

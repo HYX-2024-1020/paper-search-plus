@@ -3,6 +3,7 @@ from wos_delivery import deliver
 from cnki.foreground import background_args, bring_to_front, current_desktop_name, is_interactive_desktop, minimize_window
 from cnki.quality import observed_order
 import asyncio
+import httpx
 from contextlib import asynccontextmanager
 import json
 import os
@@ -13,7 +14,7 @@ from typing import Literal
 from weakref import WeakSet
 from pydantic import BaseModel
 from playwright.async_api import expect
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from playwright.async_api import async_playwright, Error as BrowserError, TimeoutError as BrowserTimeout
 
@@ -21,6 +22,22 @@ HOME = "https://www.webofscience.com/wos/woscc"
 SEARCH_URL = HOME + "/basic-search"
 WOS_HOST = urlsplit(HOME).hostname
 CLARIVATE_LOGIN_HOST = "access.clarivate.com"
+
+# 站点壳层的标题文本，绝不能当论文题名写入文件名或 RIS。
+_SHELL_TITLES = {
+    "wos top header", "web of science", "web of science core collection",
+    "search results", "full record", "record", "sign in", "access clarivate",
+}
+
+
+def usable_title(value: str | None) -> str | None:
+    """过滤站点壳层标题，返回可当作论文题名的字符串。"""
+    if not value:
+        return None
+    title = re.sub(r"\s+", " ", str(value)).strip(" .;|")
+    if not title or title.casefold() in _SHELL_TITLES:
+        return None
+    return title
 LOGIN_URL = os.environ.get("WOS_LOGIN_URL")
 STATE_ROOT = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_STATE_HOME")
                   or Path.home() / ".local" / "state")
@@ -340,6 +357,14 @@ async def _extract_full_record_data(page, record):
     await section.wait_for(timeout=20000)
     await page.get_by_text("Citation Network", exact=True).first.wait_for(timeout=15000)
 
+    # 全文链接区是异步渲染的；先等它就位，否则开放获取徽章会被漏读，
+    # 导致 open_access 与列表页结果不一致。
+    try:
+        await page.locator("app-full-record-links").first.wait_for(timeout=6000)
+        await asyncio.sleep(0.6)
+    except BrowserError:
+        pass
+
     # Expand hidden fields only when Web of Science Index is not already visible in DOM.
     try:
         has_edition = await page.locator('[data-ta^="FullRRPTa-editionWOS."]').count()
@@ -386,11 +411,25 @@ async def _extract_full_record_data(page, record):
                 .filter(Boolean);
             return texts.length ? [...new Set(texts)].join('\\n') : null;
         };
+        const readFirst = selectors => {
+            for (const selector of selectors) {
+                const value = readOne(selector);
+                if (value) return value;
+            }
+            return null;
+        };
+        const metaTitle = (() => {
+            const meta = document.querySelector('meta[name="citation_title" i]');
+            return meta ? (meta.getAttribute('content') || '').trim() || null : null;
+        })();
         const oaLinks = [...document.querySelectorAll('app-full-record-links a, app-full-record-links button')]
             .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
             .filter(t => /free full text|free published|free accepted|free submitted|open access/i.test(t));
+        const oaBadges = readAll('[data-ta*="openAccess" i], [data-ta*="openaccess" i], .open-access-label, .openAccess');
         return {
-            title: readOne('[data-ta="FullRTa-fullRecordtitle-0"], h1.title, h1'),
+            title: readFirst(['[data-ta="FullRTa-fullRecordtitle-0"]', 'h1.title', '.title.text--large']),
+            title_meta: metaTitle,
+            title_document: (document.title || '').replace(/\\s*[|\\-–]\\s*Web of Science.*$/i, '').trim() || null,
             authors_standard: stdAuthors,
             authors_display: dispAuthors,
             journal: readOne('[data-ta="jcrSidenav-0-main-header"], [data-ta="FullRTa-sourceTitle"]'),
@@ -404,7 +443,7 @@ async def _extract_full_record_data(page, record):
             abstract: readAbstract(),
             editions: editions,
             jcr_editions: jcrEditions,
-            oa_labels: [...new Set(oaLinks)],
+            oa_labels: [...new Set([...oaLinks, ...oaBadges])],
         };
     }""")
 
@@ -432,8 +471,12 @@ async def _extract_full_record_data(page, record):
     doc_type = "; ".join(dict.fromkeys(dom.get("document_types") or [])) or field("Document Type")
     oa_labels = list(dict.fromkeys((record.get("open_access_labels") or []) + (dom.get("oa_labels") or [])))
 
+    resolved_title = (usable_title(record.get("title"))
+                      or usable_title(dom.get("title"))
+                      or usable_title(dom.get("title_meta"))
+                      or usable_title(dom.get("title_document")))
     record.update({
-        "title": record.get("title") or dom.get("title"),
+        "title": resolved_title,
         "authors": "; ".join(authors_list) if authors_list else raw_authors,
         "authors_list": authors_list,
         "publication_date": date or record.get("publication_date"),
@@ -459,6 +502,20 @@ async def _extract_full_record_data(page, record):
 async def _record_metadata(page, record):
     await page.goto(record["url"], wait_until="domcontentloaded", timeout=35000)
     await _extract_full_record_data(page, record)
+
+
+async def _title_from_openalex(doi: str | None) -> str | None:
+    """按 DOI 从 OpenAlex 取题名，作为详情页解析失败时的兜底。"""
+    if not doi:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+            response = await client.get(
+                "https://api.openalex.org/works/https://doi.org/" + quote(doi, safe="/"))
+            response.raise_for_status()
+            return usable_title((response.json() or {}).get("title"))
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 async def wait_for_search_form(page, session, login_wait):
@@ -594,6 +651,9 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
                 try:
                     record = {"title": "", "accession": accession, "url": record_url, "citation_scope": "WOSCC"}
                     await _extract_full_record_data(page, record)
+                    if not record.get("title"):
+                        # 详情页 DOM 异常时用 DOI 回查开放题名，避免把壳层标题写进文件名。
+                        record["title"] = await _title_from_openalex(record.get("doi"))
                     if record.get("title"):
                         try:
                             await deliver(page, record, Path(output_dir), full_text or bool(collection_name), collection_name)

@@ -64,6 +64,24 @@ async def _wait_results_refresh(page, before, timeout: float = 2.0) -> None:
         await asyncio.sleep(0.15)
 
 
+def _basic_query_from_professional(query: str) -> str | None:
+    """把「只由 SU 子句组成」的专业检索式降级为基础检索词。
+
+    知网专业检索结果页没有「来源类别」分面（该分面只存在于总库/高级检索视图），
+    因此带 source_index 的专业检索无法在结果页二次筛选。对最常见的
+    ``SU='A' and SU='B'`` 形式，改用 ``A B`` 做基础检索再去勾选分面，语义最接近。
+    复合字段（TI/KY/AB 等）或含括号语法的检索式不降级，避免悄悄改变检索含义。
+    """
+    terms = [a or b for a, b in re.findall(r"SU\s*=\s*(?:'([^']+)'|\"([^\"]+)\")", query, flags=re.I)]
+    if not terms:
+        return None
+    residual = re.sub(r"SU\s*=\s*(?:'[^']+'|\"[^\"]+\")", "", query, flags=re.I)
+    residual = re.sub(r"(?i)\b(?:and|or|not)\b|[()\s]", "", residual)
+    if residual:
+        return None
+    return " ".join(term.strip() for term in terms if term.strip()) or None
+
+
 async def _expand_source_group(page) -> bool:
     """展开「来源类别」分面分组，触发站点异步加载该组选项。
 
@@ -95,6 +113,38 @@ async def _expand_source_group(page) -> bool:
     return True
 
 
+async def _source_filter_diagnostics(page) -> dict:
+    """收集「来源类别」分面的现场状态，供失败时定位选择器/分面变化。"""
+    try:
+        return await page.evaluate("""() => {
+            const dls = [...document.querySelectorAll('dl')];
+            const source = dls.find(d => (d.querySelector('dt')?.innerText || '').includes('来源类别'))
+                || document.querySelector('dl[groupid="LYBSM"]');
+            const box = source ? source.querySelector('.resultlist') : null;
+            const labels = box ? [...box.querySelectorAll('input[type=checkbox]')]
+                .map(c => c.getAttribute('title') || c.getAttribute('text') || '').filter(Boolean) : [];
+            const allCbTitles = [...document.querySelectorAll('input[type=checkbox]')]
+                .map(c => c.getAttribute('title') || '').filter(Boolean);
+            const url = location.href;
+            const totals = (document.body.innerText.match(/共找到\\s*[\\d,]+\\s*条结果/) || [null])[0];
+            return {
+                facet_found: Boolean(source),
+                facet_groupid: source ? source.getAttribute('groupid') : null,
+                facet_class: source ? source.className : null,
+                option_count: labels.length,
+                option_labels: labels.slice(0, 12),
+                checkbox_titles_containing_core: allCbTitles.filter(t => /核心|CSSCI|CSCD|EI|SCI/.test(t)).slice(0, 12),
+                selected_tags: [...document.querySelectorAll('.selected, .sel-list a, .condition a')]
+                    .map(e => (e.innerText || '').trim()).filter(Boolean).slice(0, 10),
+                total_text: totals,
+                search_mode_hint: url.includes('AdvSearch') ? 'professional' : 'basic',
+                url,
+            };
+        }""")
+    except Exception as error:  # noqa: BLE001
+        return {"diagnostics_error": f"{type(error).__name__}: {error}"}
+
+
 async def _apply_source_category(page, category):
     aliases = SOURCE_CATEGORIES[category]
 
@@ -121,7 +171,8 @@ async def _apply_source_category(page, category):
                 break
             await asyncio.sleep(0.25)
     if await checkbox.count() != 1:
-        return {"status": "source_filter_unavailable", "label": category}
+        return {"status": "source_filter_unavailable", "label": category,
+                "diagnostics": await _source_filter_diagnostics(page)}
     if await checkbox.is_checked():
         return {"status": "confirmed", "label": category, "basis": "site_checkbox"}
     before = await _result_signature(page)
@@ -130,9 +181,16 @@ async def _apply_source_category(page, category):
         await anchor.click(timeout=4000)
     else:
         await checkbox.check(timeout=4000)
+    checked_after_click = None
+    after = before
     for _ in range(24):
         if await _detect_captcha(page):
             break
+        if checked_after_click is None:
+            try:
+                checked_after_click = bool(await checkbox.count()) and await checkbox.is_checked()
+            except Exception:
+                checked_after_click = None
         after = await _result_signature(page)
         # 站点应用分组后会重建侧栏，原 checkbox 节点可能被替换掉；
         # 因此以「结果总数或首屏条目发生变化」作为唯一可信证据。
@@ -140,7 +198,11 @@ async def _apply_source_category(page, category):
             return {"status": "confirmed", "label": category,
                     "basis": "site_checkbox_and_results_refresh"}
         await asyncio.sleep(0.25)
-    return {"status": "source_filter_unconfirmed", "label": category}
+    return {"status": "source_filter_unconfirmed", "label": category,
+            "checked_after_click": checked_after_click,
+            "before_total": (before[0], len(before[1])),
+            "after_total": (after[0], len(after[1])),
+            "diagnostics": await _source_filter_diagnostics(page)}
 
 # 检索框 / 检索按钮选择器
 _INPUT_SELECTORS = ["input#txt_search", "input.search-input", "input[name='kw']"]
@@ -575,6 +637,17 @@ async def search_papers(
         source_index = source_index.strip().upper()
         if source_index not in SOURCE_CATEGORIES:
             raise ValueError("Unsupported CNKI source category: " + source_index)
+    # 专业检索结果页没有来源类别分面；只由 SU 子句组成的检索式降级为基础检索，
+    # 这样 source_index 才能真正生效（否则只会白等超时）。
+    original_query = None
+    search_mode_fallback = None
+    if search_mode == "professional" and source_index:
+        basic_query = _basic_query_from_professional(query)
+        if basic_query:
+            original_query = query
+            query = basic_query
+            search_mode = "basic"
+            search_mode_fallback = "professional_source_filter"
     ctx = await get_context()
     key = (query, year_start, year_end, db_code, source_index, search_mode, sort_by)
     page = await _search_page(ctx, key)
@@ -605,6 +678,8 @@ async def search_papers(
                 "success": True,
                 "status": "zero_hits",
                 "search_mode": search_mode,
+                "search_mode_fallback": search_mode_fallback,
+                "original_query": original_query,
                 "query": query,
                 "count": 0,
                 "site_total": 0,
@@ -621,6 +696,8 @@ async def search_papers(
                 "success": False,
                 "status": status,
                 "search_mode": search_mode,
+                "search_mode_fallback": search_mode_fallback,
+                "original_query": original_query,
                 "query": query,
                 "count": 0,
                 "papers": [],
@@ -725,7 +802,9 @@ async def search_papers(
             "status": status,
             "verification_required": status == "verification_required",
             "query": query,
+            "original_query": original_query,
             "search_mode": search_mode,
+            "search_mode_fallback": search_mode_fallback,
             "source_index": source_index,
             "source_filter": source_filter,
             "document_type_confirmed": db_code if (typed or confirmed_site_type) else None,

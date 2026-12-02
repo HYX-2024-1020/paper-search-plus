@@ -1,5 +1,6 @@
 """Publish reviewed bibliographic evidence and reconcile local files and Zotero."""
 
+import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
@@ -578,20 +580,65 @@ async def deliver(selection, report, directory, project, config_path, providers,
                          and (entry.get("result", {}).get("status") in PAUSED or entry.get("state") == "blocked")
                          for section in ("queries", "details") for entry in block.get(section, {}).values())}
         queue = papers if archive_only else papers + reserves
+        reserve_attempts = report.setdefault("reserve_attempts", {})
         processed = 0
+        # 知网一次抓取会连开详情页和下载，连续提交最容易把风控抬到点选文字验证。
+        # 交付阶段按库限速，宁可慢一点也不要整段失效。
+        pace = {
+            "cnki": float(os.environ.get("PSP_CNKI_DOWNLOAD_INTERVAL", "10")),
+            "wos": float(os.environ.get("PSP_WOS_DOWNLOAD_INTERVAL", "1")),
+        }
+        last_call = {}
+
+        async def pace_provider(paper):
+            provider = "cnki" if (paper.get("database_urls") or {}).get("cnki") else "wos"
+            gap = pace.get(provider, 0.0)
+            if gap <= 0:
+                return
+            waited = time.monotonic() - last_call.get(provider, 0.0)
+            if waited < gap:
+                await asyncio.sleep(gap - waited)
+            last_call[provider] = time.monotonic()
+
         for paper in queue:
             if record_id(paper) not in items:
                 gaps = delivery_summary(report)["direction_full_text_shortfall"]
                 if not any(direction in gaps for direction in paper.get("directions", [])):
                     continue
+                providers_of = {name for name in (paper.get("database_urls") or {})
+                                if name in {"cnki", "wos"}}
+                if providers_of and providers_of <= paused:
+                    # 该库处于暂停/待人工验证状态，明知下不到就不提升，避免清单与 Zotero 膨胀。
+                    print(
+                        f"[deliver reserve] skipped ({'/'.join(sorted(providers_of))} 暂停中): "
+                        f"{paper['title'][:80]}",
+                        file=sys.stderr, flush=True,
+                    )
+                    continue
+                # 先尝试拿到全文，成功后才转正；未补齐全文的备选只在报告里留尝试记录。
+                await pace_provider(paper)
+                outcome = await download(paper, source_dir, provider_call, paused)
+                reserve_attempts[record_id(paper)] = outcome
+                if outcome.get("status") != "verified":
+                    print(
+                        f"[deliver reserve] not promoted ({outcome.get('status')}): {paper['title'][:80]}",
+                        file=sys.stderr, flush=True,
+                    )
+                    checkpoint()
+                    continue
                 papers.append(paper)
-                selection["reserves"].remove(paper)
+                try:
+                    selection["reserves"].remove(paper)
+                except ValueError:
+                    pass
+                items[record_id(paper)] = {"full_text": outcome}
                 export_record(paper)
                 print(
                     f"[deliver reserve] promoted ({'/'.join(paper.get('directions', []))}): {paper['title'][:80]}",
                     file=sys.stderr, flush=True,
                 )
                 checkpoint()
+                continue
             processed += 1
             total_active = len(papers)
             item = items[record_id(paper)]
@@ -618,6 +665,7 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     paused.add(previous.get("retry_provider", "cnki"))
                     continue
             print(f"[deliver {processed}/{total_active}] fetching: {paper['title'][:80]}", file=sys.stderr, flush=True)
+            await pace_provider(paper)
             outcome = await download(paper, source_dir, provider_call, paused)
             item["full_text"] = outcome
             detail_tag = _access_classification(outcome) or ""

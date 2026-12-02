@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import re
 import sys
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import Error as BrowserError
@@ -24,6 +25,10 @@ except Exception as _captcha_error:  # noqa: BLE001
     print(f"知网自动验证不可用（{_captcha_error}），将退回人工验证", file=sys.stderr, flush=True)
 
 DEFAULT_WAIT = 30
+# 知网的风控等级是「按请求速率」限时抬升的：触发点选文字（clickWord）后，
+# 静置一段时间会回落到滑块拼图。暂停标记因此带冷却时间，超时后自动续办，
+# 避免一次风控把整段知网链路永久停死；设为 0 则恢复旧行为（必须人工恢复）。
+PAUSE_COOLDOWN = float(os.getenv("CNKI_PAUSE_COOLDOWN", "180"))
 MIN_REQUEST_INTERVAL = float(os.getenv("CNKI_MIN_REQUEST_INTERVAL", "2.5"))
 _THROTTLED_OPS = {"search_papers", "search_multi_sort", "details", "download_paper"}
 _operation_lock = asyncio.Lock()
@@ -164,11 +169,32 @@ def guard_operation(operation):
         cancel_idle_close()
         async with _operation_lock:
             if _pause_file.exists():
-                return verification_result(
-                    "知网此前已因安全验证暂停。请确认可正常访问后，明确要求恢复再继续。",
-                    already_paused=True,
-                    verification_window_opened=False,
-                )
+                age = 0.0
+                try:
+                    age = max(0.0, time.time() - _pause_file.stat().st_mtime)
+                except OSError:
+                    age = 0.0
+                if PAUSE_COOLDOWN > 0 and age >= PAUSE_COOLDOWN:
+                    # 冷却已过：站点风控通常已回落，自动续办一次。
+                    _pause_file.unlink(missing_ok=True)
+                    print(
+                        f"知网暂停已冷却 {age:.0f} 秒（阈值 {PAUSE_COOLDOWN:.0f} 秒），自动恢复并重试本次请求。",
+                        file=sys.stderr, flush=True,
+                    )
+                else:
+                    remaining = int(max(0.0, PAUSE_COOLDOWN - age)) if PAUSE_COOLDOWN > 0 else None
+                    result = verification_result(
+                        "知网此前已因安全验证暂停。请确认可正常访问后，明确要求恢复再继续。",
+                        already_paused=True,
+                        verification_window_opened=False,
+                    )
+                    if remaining is not None:
+                        result["message"] = (
+                            f"知网因安全验证暂停，冷却剩余约 {remaining} 秒后自动重试；"
+                            "也可由人工完成验证后明确恢复。"
+                        )
+                        result["retry_after_seconds"] = remaining
+                    return result
             await _apply_polite_interval(getattr(operation, "__name__", ""))
             try:
                 result = await operation(*args, **kwargs)
