@@ -1165,7 +1165,11 @@ class ClickWordSolverTests(unittest.IsolatedAsyncioTestCase):
 
         img = PILImage.new("RGB", (310, 155), (236, 232, 228))
         draw = ImageDraw.Draw(img)
-        font_path = clickword._windows_font("msyhbd.ttc") or clickword._windows_font("simhei.ttf")
+        font_path = (clickword._windows_font("msyhbd.ttc")
+                     or clickword._windows_font("simhei.ttf")
+                     or clickword._windows_font("Dengb.ttf"))
+        if not font_path:
+            raise unittest.SkipTest("运行环境没有中文字体，跳过点选字形用例")
         font = ImageFont.truetype(font_path, 30)
         spots = [(30, 20), (120, 60), (220, 95), (60, 100)]
         colors = [(36, 200, 60), (200, 40, 160), (20, 60, 200), (210, 170, 20)]
