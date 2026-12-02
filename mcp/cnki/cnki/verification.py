@@ -520,16 +520,27 @@ async def pause_if_active(page):
     if not await active(page):
         return False
     print(f"知网验证检测：命中验证页 {page.url.split('?')[0]}", file=sys.stderr, flush=True)
-    # 先尝试自动通过滑块拼图；不适用（人工点选、未开启）时才进入暂停流程。
     captcha = _captcha
     if captcha is not None:
+        # ① 已经是滑块：直接解
         try:
             if await captcha.solve_if_challenged(page):
                 if not captcha.is_challenge_url(page.url):
                     return False
         except Exception as error:  # noqa: BLE001
             print(f"知网自动验证异常：{error}", file=sys.stderr, flush=True)
-    # 点选文字（clickWord）默认关闭；开启后先自动试 1 次，失败立刻交回人工流程。
+        # ② 点选文字 / 输入文字：把挑战改判成滑块再解（实测 check 只认本次 get 的 token）
+        if captcha.is_challenge_url(page.url):
+            try:
+                if await captcha.switch_to_block_puzzle(page):
+                    print("知网验证已切换为滑块（blockPuzzle），改走滑块求解", file=sys.stderr, flush=True)
+                    _verification_trace.append(_trace_entry("switched_to_block_puzzle", page.url))
+                    if await captcha.solve_if_challenged(page):
+                        if not captcha.is_challenge_url(page.url):
+                            return False
+            except Exception as error:  # noqa: BLE001
+                print(f"知网切换滑块验证异常：{error}", file=sys.stderr, flush=True)
+    # ③ 兜底：点选文字自动解算（默认关闭，实测准确率低，仅作最后尝试）
     try:
         from . import clickword
         if clickword.enabled() and await clickword.is_click_word(page):
