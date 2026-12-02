@@ -2,6 +2,7 @@
 import asyncio
 from functools import wraps
 import inspect
+import json
 import os
 from pathlib import Path
 import random
@@ -24,11 +25,18 @@ except Exception as _captcha_error:  # noqa: BLE001
     _captcha = None
     print(f"知网自动验证不可用（{_captcha_error}），将退回人工验证", file=sys.stderr, flush=True)
 
-DEFAULT_WAIT = 30
+# 人工验证的被动观察窗口：知网滑块/点选通常 10–40 秒内可完成，
+# 窗口太短会把「人刚开始点」变成「已暂停」，因此放宽到 75 秒。
+DEFAULT_WAIT = int(os.getenv("CNKI_VERIFY_WAIT", "75"))
 # 知网的风控等级是「按请求速率」限时抬升的：触发点选文字（clickWord）后，
-# 静置一段时间会回落到滑块拼图。暂停标记因此带冷却时间，超时后自动续办，
-# 避免一次风控把整段知网链路永久停死；设为 0 则恢复旧行为（必须人工恢复）。
-PAUSE_COOLDOWN = float(os.getenv("CNKI_PAUSE_COOLDOWN", "180"))
+# 静置一段时间会回落到滑块拼图。这里用「首次 45 秒、连续触发逐次翻倍」的
+# 短冷却替代早先的一触即永久锁死；设为 0 则恢复旧行为（必须人工恢复）。
+PAUSE_COOLDOWN = float(os.getenv("CNKI_PAUSE_COOLDOWN", "45"))
+PAUSE_COOLDOWN_MAX = float(os.getenv("CNKI_PAUSE_MAX_COOLDOWN", "300"))
+# 冷却期内再次触发验证，说明风控仍在高位，冷却时间按 2 倍递增。
+PAUSE_STREAK_WINDOW = float(os.getenv("CNKI_PAUSE_STREAK_WINDOW", "600"))
+# 刚触发验证后的最短静默时间；超过它的新请求不再直接拒绝，而是自动重新探测。
+PROBE_MIN_GAP = float(os.getenv("CNKI_PROBE_MIN_GAP", "8"))
 MIN_REQUEST_INTERVAL = float(os.getenv("CNKI_MIN_REQUEST_INTERVAL", "2.5"))
 _THROTTLED_OPS = {"search_papers", "search_multi_sort", "details", "download_paper"}
 _operation_lock = asyncio.Lock()
@@ -65,6 +73,68 @@ def _detach_listener(page=None):
     _pending_listener = None
 
 
+# ─── 暂停状态（跨进程共享，但只做短冷却，不再永久锁死） ────────────
+
+def _pause_state() -> dict:
+    """读取暂停标记。新格式为 JSON；旧的空标记文件用 mtime 兜底。"""
+    try:
+        raw = _pause_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            try:
+                paused_at = float(data.get("paused_at") or 0)
+            except (TypeError, ValueError):
+                paused_at = 0.0
+            if paused_at > 0:
+                try:
+                    streak = max(1, int(data.get("streak") or 1))
+                except (TypeError, ValueError):
+                    streak = 1
+                return {"paused_at": paused_at, "streak": streak,
+                        "reason": str(data.get("reason") or "")}
+    try:
+        return {"paused_at": _pause_file.stat().st_mtime, "streak": 1, "reason": "legacy"}
+    except OSError:
+        return {}
+
+
+def _write_pause_state(state: dict) -> None:
+    _pause_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _pause_file.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        _pause_file.touch()
+
+
+def _note_challenge(reason: str = "verification") -> dict:
+    """记录一次验证命中；短时间内连续触发时提高冷却档位。"""
+    now = time.time()
+    previous = _pause_state()
+    recent = bool(previous) and (now - float(previous.get("paused_at") or 0)) <= PAUSE_STREAK_WINDOW
+    streak = int(previous.get("streak") or 0) + 1 if recent else 1
+    state = {"paused_at": now, "streak": max(1, streak), "reason": reason}
+    _write_pause_state(state)
+    return state
+
+
+def _clear_pause() -> None:
+    _pause_file.unlink(missing_ok=True)
+
+
+def cooldown_seconds(streak: int) -> float | None:
+    """根据连续验证次数给出冷却秒数；返回 None 表示只接受人工恢复。"""
+    if PAUSE_COOLDOWN <= 0:
+        return None
+    exponent = max(0, min(int(streak) - 1, 8))
+    return min(PAUSE_COOLDOWN * (2 ** exponent), max(PAUSE_COOLDOWN, PAUSE_COOLDOWN_MAX))
+
+
 def verification_result(
     message: str | None = None,
     *,
@@ -83,7 +153,7 @@ def verification_result(
         "logged_in": False,
         "already_paused": already_paused,
         "verification_waited": verification_waited,
-        "message": message or "知网访问已暂停。请勿连续提交验证，待可正常访问后明确恢复此配置。",
+        "message": message or "知网返回了安全验证页。完成验证后会自动继续；无需手动恢复。",
     }
     if verification_window_opened is not None:
         payload["verification_window_opened"] = verification_window_opened
@@ -122,7 +192,7 @@ async def _wait_for_manual_verification(wait_seconds: int) -> tuple[bool, int, s
         await minimize_window(_pending_page)
         _detach_listener(_pending_page)
         _silent_after_resume = True
-        _pause_file.unlink(missing_ok=True)
+        _clear_pause()
         _pending_page = None
         return True, waited, "resumed"
     return False, waited, "verification_required"
@@ -160,6 +230,30 @@ async def _apply_polite_interval(op_name: str) -> None:
         await asyncio.sleep(remaining)
 
 
+def _pause_hold(result: dict, state: dict, *, live: bool, remaining: float,
+                auto: bool = True) -> dict:
+    """冷却期内的轻量拒绝：只挡刚触发验证后的极短窗口，且说明会自行恢复。"""
+    reason = state.get("reason") or ""
+    if not auto:
+        message = "知网因安全验证暂停（CNKI_PAUSE_COOLDOWN=0，仅接受人工恢复）。"
+    elif reason == "non_interactive_desktop":
+        message = (
+            "当前进程运行在非交互隐藏桌面，浏览器验证窗口无法显示在屏幕上。"
+            "请改用宿主直接注册的 cnki-local MCP 工具完成人工验证（无需手动恢复）。"
+        )
+    elif live:
+        message = "知网验证标签页仍在等待人工完成；完成后会自动继续，无需手动恢复。"
+    else:
+        message = f"知网刚触发安全验证，约 {int(remaining)} 秒后自动重新探测，无需手动恢复。"
+    payload = verification_result(message, already_paused=True,
+                                  verification_window_opened=live)
+    payload["retry_after_seconds"] = int(max(0.0, remaining))
+    payload["pause_reason"] = reason
+    payload["can_auto_resume"] = auto
+    result.update(payload)
+    return result
+
+
 def guard_operation(operation):
     @wraps(operation)
     async def guarded(*args, **kwargs):
@@ -168,33 +262,34 @@ def guard_operation(operation):
 
         cancel_idle_close()
         async with _operation_lock:
-            if _pause_file.exists():
-                age = 0.0
-                try:
-                    age = max(0.0, time.time() - _pause_file.stat().st_mtime)
-                except OSError:
-                    age = 0.0
-                if PAUSE_COOLDOWN > 0 and age >= PAUSE_COOLDOWN:
-                    # 冷却已过：站点风控通常已回落，自动续办一次。
-                    _pause_file.unlink(missing_ok=True)
-                    print(
-                        f"知网暂停已冷却 {age:.0f} 秒（阈值 {PAUSE_COOLDOWN:.0f} 秒），自动恢复并重试本次请求。",
-                        file=sys.stderr, flush=True,
-                    )
+            state = _pause_state()
+            live = _pending_page is not None and not _pending_page.is_closed()
+            if state:
+                cooldown = cooldown_seconds(int(state.get("streak") or 1))
+                age = max(0.0, time.time() - float(state.get("paused_at") or 0))
+                if cooldown is None:
+                    # 兼容既有配置：CNKI_PAUSE_COOLDOWN=0 时必须由人工明确恢复。
+                    return _pause_hold({}, state, live=live, remaining=0, auto=False)
+                if cooldown <= 0 or age >= cooldown:
+                    _clear_pause()
+                    print(f"知网暂停标记已过期（{age:.0f} 秒 ≥ {cooldown:.0f} 秒），自动重新探测。",
+                          file=sys.stderr, flush=True)
+                    if live:
+                        # 陈旧验证页留着只会继续触发风控，重新探测前先收起来。
+                        _detach_listener(_pending_page)
+                        await close_repeated_page(_pending_page)
+                        _pending_page = None
+                        live = False
+                elif live:
+                    # 人工正在处理验证页；此时另开请求只会把风控抬得更高。
+                    return _pause_hold({}, state, live=True, remaining=cooldown - age)
+                elif age < PROBE_MIN_GAP:
+                    return _pause_hold({}, state, live=False, remaining=PROBE_MIN_GAP - age)
                 else:
-                    remaining = int(max(0.0, PAUSE_COOLDOWN - age)) if PAUSE_COOLDOWN > 0 else None
-                    result = verification_result(
-                        "知网此前已因安全验证暂停。请确认可正常访问后，明确要求恢复再继续。",
-                        already_paused=True,
-                        verification_window_opened=False,
-                    )
-                    if remaining is not None:
-                        result["message"] = (
-                            f"知网因安全验证暂停，冷却剩余约 {remaining} 秒后自动重试；"
-                            "也可由人工完成验证后明确恢复。"
-                        )
-                        result["retry_after_seconds"] = remaining
-                    return result
+                    # 冷却期内用户主动发起的新任务：不拒绝，改为自动重新探测一次。
+                    print(f"知网暂停冷却中（{age:.0f}/{cooldown:.0f} 秒），按新任务自动重新探测。",
+                          file=sys.stderr, flush=True)
+                    await asyncio.sleep(random.uniform(1.0, 3.0))
             await _apply_polite_interval(getattr(operation, "__name__", ""))
             try:
                 result = await operation(*args, **kwargs)
@@ -222,6 +317,8 @@ def guard_operation(operation):
                         _detach_listener(_pending_page)
                         await close_repeated_page(_pending_page)
                         _pending_page = None
+                        # 隐藏桌面永远弹不出验证窗口：记一个长冷却，别再反复重启浏览器。
+                        _note_challenge("non_interactive_desktop")
                         result["interactive_desktop"] = False
                         result["desktop_name"] = desktop
                         result["verification_state"] = "non_interactive_desktop"
@@ -232,7 +329,7 @@ def guard_operation(operation):
                             "请改用宿主直接注册的 cnki-local MCP 工具完成人工验证。"
                         )
                     elif window_open and not _silent_after_resume and wait_seconds > 0:
-                        resumed, waited, state = await _wait_for_manual_verification(wait_seconds)
+                        resumed, waited, state_name = await _wait_for_manual_verification(wait_seconds)
                         if resumed:
                             try:
                                 result = await operation(*args, **kwargs)
@@ -259,21 +356,25 @@ def guard_operation(operation):
                         else:
                             result["verification_waited"] = True
                             result["waited_seconds"] = waited
-                            result["verification_state"] = state
+                            result["verification_state"] = state_name
                             result["verification_window_opened"] = (
                                 _pending_page is not None and not _pending_page.is_closed()
                             )
-                            if state == "verification_repeated":
+                            if state_name == "verification_repeated":
                                 result["message"] = (
-                                    "验证通过后知网再次跳回验证页，已自动关闭该任务页并保持暂停。"
-                                    "请勿连续提交验证，待确认可正常访问后再明确恢复。"
+                                    "验证通过后知网再次跳回验证页，已自动关闭该任务页。"
+                                    "稍后再次调用会自动重新探测，无需手动恢复。"
                                 )
-                            elif state == "verification_page_closed":
-                                result["message"] = "验证页已关闭，知网仍暂停。若已完成验证，请明确恢复再继续。"
+                            elif state_name == "verification_page_closed":
+                                result["message"] = (
+                                    "验证页已关闭，知网仍在等待。稍后再次调用会自动重新探测，无需手动恢复。"
+                                )
                     if _verification_trace and isinstance(result, dict) and result.get("verification_required"):
                         result["verification_trace"] = list(_verification_trace)
                 else:
                     _silent_after_resume = False
+                    if not (_pending_page is not None and not _pending_page.is_closed()):
+                        _clear_pause()
             if not (_pending_page is not None and not _pending_page.is_closed()):
                 schedule_idle_close()
             return result
@@ -282,6 +383,7 @@ def guard_operation(operation):
 
 
 async def resume_after_verification(continue_once=False):
+    """可选的人工恢复：暂停已改为短冷却自动过期，调用它只是立刻放行。"""
     global _pending_page, _silent_after_resume
     from .browser import schedule_idle_close
 
@@ -303,13 +405,13 @@ async def resume_after_verification(continue_once=False):
             return {
                 **verification_result(already_paused=True, verification_window_opened=False),
                 "status": "verification_page_closed",
-                "message": "验证页已关闭，知网仍暂停。需要再次尝试时请明确恢复。",
+                "message": "验证页已关闭。再次调用工具会自动重新探测，也可稍后再试。",
             }
         if _pending_page is not None and not _pending_page.is_closed():
             await minimize_window(_pending_page)
         _detach_listener(_pending_page)
         _silent_after_resume = continue_once
-        _pause_file.unlink(missing_ok=True)
+        _clear_pause()
         _pending_page = None
         if not continue_once:
             schedule_idle_close(5.0)
@@ -389,8 +491,13 @@ async def pause_for_verification(page):
             _repeat_task = asyncio.create_task(close_repeated_page(page))
 
     _detach_listener()
-    _pause_file.parent.mkdir(parents=True, exist_ok=True)
-    _pause_file.touch()
+    reason = "verification"
+    try:
+        reason = (_captcha.challenge_type(getattr(page, "url", "") or "")
+                  if _captcha is not None else "") or reason
+    except Exception:  # noqa: BLE001
+        pass
+    _note_challenge(reason)
     _pending_page = page
     if _silent_after_resume:
         await close_repeated_page(page)

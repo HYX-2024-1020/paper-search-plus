@@ -127,4 +127,17 @@ async def wos_archive(ris_path: str, pdf_path: str, full_text_url: str,
 
 
 if __name__ == "__main__":
-    mcp.run()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Web of Science MCP server")
+    parser.add_argument("--http", nargs="?", const=8849, type=int,
+                        help="以常驻 HTTP 服务运行（默认端口 8849）")
+    parser.add_argument("--port", type=int, default=0, help="常驻服务的端口")
+    parser.add_argument("--host", default="127.0.0.1", help="常驻服务的监听地址")
+    args = parser.parse_args()
+    port = args.port or args.http
+    if port:
+        from cnki.resident import run_http
+        run_http(mcp, "wos-local", port, args.host)
+    else:
+        mcp.run()

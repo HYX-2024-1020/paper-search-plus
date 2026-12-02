@@ -704,3 +704,387 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             await gate._apply_polite_interval("check_login_status")
         self.assertEqual(len(slept), 1)
         self.assertGreaterEqual(slept[0], 1.5)
+
+
+class Round2RegressionTests(unittest.IsolatedAsyncioTestCase):
+    """R2-1 … R2-5：知网暂停状态机、Windows 长路径、WoS 下载去重、OUP OA、Skill 同步。"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+
+    # ── R2-2：Windows MAX_PATH ──────────────────────────────
+    def test_long_title_delivery_path_fits_windows_max_path(self):
+        import wos_delivery
+
+        title = ("Generative spatial artificial intelligence for sustainable smart cities: "
+                 "A pioneering large flow model for urban digital twin")
+        deep = self.folder
+        while len(str(deep)) < 150:
+            deep = deep / ("nested-segment-" + "x" * 8)
+        deep.mkdir(parents=True, exist_ok=True)
+
+        ris = wos_delivery.delivery_path(deep, title, ".ris", accession="WOS:001424275700001")
+        pdf = wos_delivery.delivery_path(deep, title, ".pdf", accession="WOS:001424275700001")
+        self.assertLessEqual(len(str(ris)), wos_delivery.MAX_PATH_CHARS)
+        self.assertLessEqual(len(str(pdf)), wos_delivery.MAX_PATH_CHARS)
+        self.assertIn("[WOS-001424275700001]", ris.name)
+        self.assertTrue(ris.name.startswith("Generative spatial"))
+        # 短目录下题名段按 TITLE_CHARS 截断，仍保留可辨认的开头
+        shallow = wos_delivery.delivery_path(self.folder, title, ".ris",
+                                             accession="WOS-001424275700001")
+        segment = shallow.stem.split(" [")[0]
+        self.assertTrue(wos_delivery._clean_title(title).startswith(segment))
+        self.assertLessEqual(len(segment), wos_delivery.TITLE_CHARS)
+        # 原始症状就是「连 RIS 都写不进去」；这里真的落盘一次。
+        ris.write_text("TY  - JOUR\n", encoding="utf-8")
+        self.assertTrue(ris.is_file())
+        self.assertEqual(ris.stem.split(" [")[0], pdf.stem.split(" [")[0])
+
+        # 旧版 150 字节命名（只在不超 MAX_PATH 的目录里写得下）仍能被续办找回
+        long_title = "Deep residual attention networks for long horizon forecasting in smart grids " * 3
+        legacy_dir = self.folder
+        new_pdf = wos_delivery.delivery_path(legacy_dir, long_title, ".pdf")
+        legacy_pdf = legacy_dir / (wos_delivery.legacy_delivery_stem(long_title) + ".pdf")
+        self.assertNotEqual(new_pdf, legacy_pdf)
+        legacy_pdf.write_bytes(b"%PDF-1.4")
+        self.assertEqual(wos_delivery.pdf_destination(long_title, None, None, str(legacy_dir)), legacy_pdf)
+        self.assertLessEqual(len(str(new_pdf)), wos_delivery.MAX_PATH_CHARS)
+
+    # ── R2-3b：机构库页面只约同域 PDF ──────────────────────
+    def test_institution_page_ignores_cross_domain_reference_pdfs(self):
+        import wos_delivery
+
+        html = (
+            '<head><meta name="citation_pdf_url" '
+            'content="https://infoscience.epfl.ch/bitstream/handle/1/2/paper.pdf"></head>'
+            '<body>'
+            '<a href="/bitstream/handle/20.500.14299/246949/main.pdf">Download PDF</a>'
+            '<a href="https://arxiv.org/pdf/2305.00510v4">ref</a>'
+            '<a href="https://proceedings.neurips.cc/paper/2020/file/1457c0d6bfcb4967418bfb8ac142f64aPaper.pdf">r2</a>'
+            '</body>'
+        )
+        parser = wos_delivery.ArticlePDFLinks("https://infoscience.epfl.ch/handle/20.500.14299/246949")
+        parser.feed(html)
+        self.assertEqual(parser.links, ["https://infoscience.epfl.ch/bitstream/handle/1/2/paper.pdf"])
+        self.assertEqual(parser.body_links, ["/bitstream/handle/20.500.14299/246949/main.pdf"])
+        self.assertEqual(len(parser.external_links), 2)
+        self.assertTrue(any("arxiv.org" in url for url in parser.external_links))
+
+        dspace7 = wos_delivery.ArticlePDFLinks("https://infoscience.epfl.ch/handle/x")
+        dspace7.feed('<a href="/server/api/core/bitstreams/abc/content">PDF</a>')
+        self.assertEqual(dspace7.body_links, ["/server/api/core/bitstreams/abc/content"])
+
+    # ── R2-3a：同一堵墙只撞一次 ────────────────────────────
+    async def test_publisher_wall_is_skipped_after_first_block(self):
+        import wos_delivery
+
+        challenged = {"www.sciencedirect.com"}
+        redirects = {"linkinghub.elsevier.com": "www.sciencedirect.com"}
+        reason, target = wos_delivery._skip_blocked_host(
+            "https://linkinghub.elsevier.com/retrieve/pii/S1566253524001", challenged, redirects)
+        self.assertEqual((reason, target), ("skipped_challenged_redirect", "www.sciencedirect.com"))
+        reason, _ = wos_delivery._skip_blocked_host(
+            "https://www.sciencedirect.com/science/article/pii/S1566253524001", challenged, redirects)
+        self.assertEqual(reason, "skipped_challenged_host")
+        reason, _ = wos_delivery._skip_blocked_host("https://arxiv.org/pdf/2305.00510v4",
+                                                    challenged, redirects)
+        self.assertIsNone(reason)
+
+        # 多跳链：doi.org → linkinghub → sciencedirect 也要被识别出来
+        chain = {"doi.org": "linkinghub.elsevier.com",
+                 "linkinghub.elsevier.com": "www.sciencedirect.com"}
+        reason, target = wos_delivery._skip_blocked_host(
+            "https://doi.org/10.1016/j.inffus.2024.102606", challenged, chain)
+        self.assertEqual((reason, target), ("skipped_challenged_redirect", "www.sciencedirect.com"))
+
+    async def test_save_pdf_does_not_repeat_the_linkinghub_wall(self):
+        import wos_delivery
+
+        record = {"title": "Fusion paper", "accession": "WOS:001291047000001",
+                  "url": "https://www.webofscience.com/wos/woscc/full-record/WOS:001291047000001"}
+        requests: list[str] = []
+
+        class Response:
+            def __init__(self, url):
+                self.url = url
+                self.status = 200
+                self.ok = True
+                self.headers = {"content-type": "text/html; charset=utf-8"}
+
+            async def body(self):
+                return b"<html><body>article shell</body></html>"
+
+            async def dispose(self):
+                pass
+
+        page = Mock()
+        page.url = record["url"]
+        page.context = Mock()
+
+        async def request_get(url, **kwargs):
+            requests.append(url)
+            return Response(url)
+
+        page.request.get = request_get
+        tab = Mock()
+        tab.url = "https://www.sciencedirect.com/science/article/pii/S1566253524001"
+        tab.is_closed = Mock(return_value=False)
+        tab.goto = AsyncMock()
+        tab.close = AsyncMock()
+        tab.wait_for_url = AsyncMock()
+        tab.wait_for_load_state = AsyncMock()
+
+        async def evaluate(script, *args):
+            if "hasTurnstile" in script:
+                return {"title": "Are you a robot?", "text": "verify you are human",
+                        "hasTurnstile": True}
+            return {"title": "", "refresh": None}
+
+        tab.evaluate = evaluate
+        links = ["https://linkinghub.elsevier.com/retrieve/pii/S1566253524001",
+                 "https://linkinghub.elsevier.com/retrieve/pii/S1566253524001?showall=true"]
+
+        with (patch.object(wos_delivery, "article_links", AsyncMock(return_value=links)),
+              patch.object(wos_delivery, "background_page", AsyncMock(return_value=tab)),
+              patch.object(wos_delivery, "resolve_full_text",
+                           AsyncMock(return_value={"full_text_status": "authorized_pdf_unavailable"}))):
+            result = await wos_delivery.save_pdf(page, record, self.folder / "x.pdf", None)
+
+        attempts = result["publisher_attempts"]
+        challenges = [a for a in attempts if a.get("result") == "bot_challenge_blocked"]
+        skipped = [a for a in attempts if a.get("result") == "skipped_challenged_redirect"]
+        self.assertEqual(len(challenges), 1)
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["redirect_host"], "www.sciencedirect.com")
+        self.assertEqual(len(requests), 1)  # 第二个 linkinghub 入口被直接跳过，不再发请求
+
+    # ── R2-4：OUP Gold OA 标识 ─────────────────────────────
+    async def test_full_record_uses_openalex_when_badge_missing(self):
+        page = Mock()
+        section = Mock()
+        section.wait_for = AsyncMock()
+        page.get_by_role.return_value = section
+        text_locator = Mock()
+        text_locator.first = Mock()
+        text_locator.first.wait_for = AsyncMock()
+        page.get_by_text.return_value = text_locator
+
+        def locator(selector):
+            node = Mock()
+            node.first = Mock()
+            node.first.wait_for = AsyncMock()
+            node.first.count = AsyncMock(return_value=0)
+            node.count = AsyncMock(return_value=1 if "editionWOS" in selector else 0)
+            node.inner_text = AsyncMock(return_value="")
+            return node
+
+        page.locator.side_effect = locator
+        dom = {
+            "title": "Policy learning in the platform economy", "title_meta": None,
+            "title_document": None, "authors_standard": ["Doe, J"],
+            "authors_display": [], "journal": "Policy and Society",
+            "volume": "43", "issue": "2", "pages": "100-120", "article_number": None,
+            "pubdate": "2024", "doi": "10.1093/polsoc/puae025",
+            "document_types": ["Article"], "abstract": "Open access abstract.",
+            "editions": ["Social Sciences Citation Index (SSCI)"], "jcr_editions": [],
+            "oa_labels": [],
+        }
+        page.evaluate = AsyncMock(return_value=dom)
+        record = {"title": "", "accession": "WOS:001281754400001", "citation_scope": "WOSCC",
+                  "url": "https://www.webofscience.com/wos/woscc/full-record/WOS:001281754400001"}
+        lookup = AsyncMock(return_value={"is_oa": True, "oa_status": "gold"})
+        with patch.object(wos_search, "_open_access_from_openalex", lookup):
+            await wos_search._extract_full_record_data(page, record)
+        self.assertTrue(record["open_access"])
+        self.assertEqual(record["open_access_labels"], ["OpenAlex: gold"])
+        self.assertEqual(record["oa_status"], "gold")
+        lookup.assert_awaited_once_with("10.1093/polsoc/puae025")
+
+        # 页面已有徽章时不再额外回查
+        record2 = dict(record)
+        record2.pop("open_access_labels", None)
+        dom2 = dict(dom, oa_labels=["Open Access"])
+        page.evaluate = AsyncMock(return_value=dom2)
+        lookup.reset_mock()
+        with patch.object(wos_search, "_open_access_from_openalex", lookup):
+            await wos_search._extract_full_record_data(page, {**record2, "title": ""})
+        lookup.assert_not_awaited()
+
+    # ── R2-1：知网暂停状态机 ───────────────────────────────
+    async def test_cnki_pause_expires_and_probes_instead_of_deadlocking(self):
+        import json as jsonlib
+        import time
+        from cnki import browser as cnki_browser, verification as gate
+
+        marker = self.folder / "paused"
+        ran = []
+
+        @gate.guard_operation
+        async def op():
+            ran.append(1)
+            return {"status": "ok"}
+
+        with (patch.object(gate, "_pause_file", marker),
+              patch.object(gate, "_pending_page", None),
+              patch.object(gate, "_silent_after_resume", False),
+              patch.object(gate, "_last_request_at", 0.0),
+              patch.object(gate.random, "uniform", return_value=0.0),
+              patch.object(cnki_browser, "schedule_idle_close", Mock())):
+            gate._note_challenge("blockPuzzle")
+            blocked = await op()
+            self.assertFalse(ran)
+            self.assertTrue(blocked["already_paused"])
+            self.assertTrue(blocked["can_auto_resume"])
+            self.assertIs(blocked["verification_window_opened"], False)
+            self.assertLessEqual(blocked["retry_after_seconds"], 8)
+
+            # 冷却期内用户主动重跑：自动重新探测，而不是陈旧标记直接拒绝
+            marker.write_text(jsonlib.dumps({"paused_at": time.time() - 20, "streak": 1,
+                                             "reason": "blockPuzzle"}), encoding="utf-8")
+            recovered = await op()
+            self.assertEqual(recovered["status"], "ok")
+            self.assertEqual(len(ran), 1)
+            self.assertFalse(marker.exists())
+
+            # 连续触发才升级冷却，且封顶
+            self.assertEqual(gate._note_challenge("clickWord")["streak"], 1)
+            self.assertEqual(gate._note_challenge("clickWord")["streak"], 2)
+            self.assertGreater(gate.cooldown_seconds(2), gate.cooldown_seconds(1))
+            self.assertLessEqual(gate.cooldown_seconds(9), gate.PAUSE_COOLDOWN_MAX)
+
+            # 冷却过后自动放行
+            marker.write_text(jsonlib.dumps({"paused_at": time.time() - gate.PAUSE_COOLDOWN - 5,
+                                             "streak": 1, "reason": "blockPuzzle"}), encoding="utf-8")
+            self.assertEqual((await op())["status"], "ok")
+            self.assertEqual(len(ran), 2)
+
+    async def test_cnki_login_status_reads_cookie_file_without_browser(self):
+        import json as jsonlib
+        import time
+        from urllib.parse import quote
+        from cnki import browser as cnki_browser
+
+        cookie_file = self.folder / "cookies.json"
+        cookie_file.write_text(jsonlib.dumps([
+            {"name": "_shibsession_abcdef", "value": "x", "domain": ".cnki.net",
+             "path": "/", "expires": time.time() + 600},
+            {"name": "last_org", "value": quote("长安大学"), "domain": ".cnki.net",
+             "path": "/", "expires": -1},
+        ], ensure_ascii=False), encoding="utf-8")
+
+        with (patch.object(cnki_browser, "_context", None),
+              patch.object(cnki_browser, "COOKIE_FILE", str(cookie_file)),
+              patch.object(cnki_browser, "get_context",
+                           AsyncMock(side_effect=AssertionError("browser started")))):
+            result = await cnki_browser.check_login_status()
+            self.assertTrue(result["logged_in"])
+            self.assertEqual(result["probe"], "cookie_file")
+            self.assertEqual(result["org"], "长安大学")
+            self.assertLess(result["elapsed_seconds"], 0.5)
+
+            cookie_file.write_text("[]", encoding="utf-8")
+            empty = await cnki_browser.check_login_status(probe=False)
+            self.assertFalse(empty["logged_in"])
+            self.assertEqual(empty["probe"], "none")
+            self.assertEqual(empty["status"], "login_unconfirmed")
+
+    async def test_workflow_skips_cnki_on_hidden_desktop(self):
+        plan = {"queries": [{"id": "q1", "parameters": {"query": "SU='测试'"}}]}
+        state = {}
+        with (patch.object(workflow, "hidden_desktop_blocker", return_value="exebox-ABC"),
+              patch.object(workflow, "connect",
+                           Mock(side_effect=AssertionError("should not launch a browser")))):
+            await workflow.search_provider("cnki", {"server": "cnki-local", "operations": {}},
+                                           None, None, plan, state, lambda: None)
+        self.assertEqual(state["environment"]["status"], "non_interactive_desktop")
+        self.assertIn("exebox-ABC", state["error"])
+        self.assertIn("cnki", workflow.incomplete_sources({"search": {"cnki": state}}))
+
+    async def test_workflow_cnki_details_default_off(self):
+        plan = {"topic": "t", "providers": {"cnki": {"queries": [
+            {"id": "q1", "parameters": {"query": "SU='测试'"}}]}}}
+        report = {"topic": "t"}
+        calls = []
+
+        async def fake_invoke(client, ops, action, params):
+            calls.append(action)
+            return {"status": "ok", "papers": [
+                {"title": "A", "year": 2025, "url": "https://kns.cnki.net/kcms2/article/abstract?v=1"}]}
+
+        providers = {"cnki": {"server": "cnki-local", "operations": {}}}
+        with (patch.object(workflow, "connect", connection),
+              patch.object(workflow, "invoke", fake_invoke),
+              patch.object(workflow, "hidden_desktop_blocker", return_value=None)):
+            await workflow.search(plan, report, None, None, providers, lambda: None)
+
+        self.assertEqual(calls, ["search"])
+        self.assertEqual(report["plan"]["providers"]["cnki"]["details_limit"], 0)
+
+    # ── R2-5：Skill 安装目录同步 ───────────────────────────
+    def test_sync_skill_is_idempotent_and_detects_drift(self):
+        import importlib.util
+        import hashlib
+
+        repo = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("sync_skill", repo / "scripts/sync_skill.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        files = module.source_files()
+        self.assertIn("scripts/workflow.py", files)
+        self.assertNotIn("SKILL_BUILD.json", files)
+        manifest = module.build_manifest(files)
+        target = self.folder / "installed"
+        first = module.sync(target, files, manifest, clean=False)
+        self.assertGreater(first["copied"], 0)
+        self.assertEqual(module.check(target, files, manifest)["status"], "current")
+        self.assertEqual(module.sync(target, files, manifest, clean=False)["copied"], 0)
+
+        (target / "scripts/workflow.py").write_text("# stale copy\n", encoding="utf-8")
+        drift = module.check(target, files, manifest)
+        self.assertEqual(drift["status"], "outdated")
+        self.assertIn("scripts/workflow.py", [item["file"] for item in drift["drift"]])
+        self.assertEqual(module.sync(target, files, manifest, clean=False)["copied"], 1)
+
+        stale_manifest = self.folder / "no-manifest"
+        self.assertEqual(module.check(stale_manifest, files, manifest)["status"], "missing_manifest")
+        self.assertEqual(hashlib.sha256(b"x").hexdigest(),
+                         "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881")
+
+    def test_workflow_warns_when_installed_copy_is_stale(self):
+        import hashlib
+        import json as jsonlib
+
+        fake_skill = self.folder / "installed-skill"
+        (fake_skill / "scripts").mkdir(parents=True)
+        (fake_skill / "scripts/workflow.py").write_text("v1", encoding="utf-8")
+        manifest = {"files": {"scripts/workflow.py": hashlib.sha256(b"v1").hexdigest()}}
+        (fake_skill / "SKILL_BUILD.json").write_text(jsonlib.dumps(manifest), encoding="utf-8")
+        with patch.object(workflow, "SKILL", fake_skill):
+            self.assertIsNone(workflow.installation_warning())
+            (fake_skill / "scripts/workflow.py").write_text("v2", encoding="utf-8")
+            self.assertIn("不一致", workflow.installation_warning())
+            (fake_skill / "scripts/workflow.py").unlink()
+            self.assertIn("不一致", workflow.installation_warning())
+            (fake_skill / "SKILL_BUILD.json").unlink()
+            self.assertIn("SKILL_BUILD.json", workflow.installation_warning())
+
+    def test_cnki_download_filename_respects_path_budget(self):
+        from cnki import download as cnki_download
+
+        long_title = "面向城市数字孪生的生成式空间人工智能大流模型研究" * 6
+        name = cnki_download._safe_filename(long_title, ".pdf", self.folder)
+        self.assertTrue(name.endswith(".pdf"))
+        self.assertLessEqual(len(name) - 4, cnki_download._TITLE_CHARS)
+        self.assertTrue(long_title.startswith(name[:-4]))
+
+        deep = self.folder
+        while len(str(deep)) < 150:
+            deep = deep / ("nested-segment-" + "x" * 8)
+        deep.mkdir(parents=True, exist_ok=True)
+        deep_name = cnki_download._safe_filename(long_title, ".pdf", deep)
+        self.assertLessEqual(len(str(deep / deep_name)), cnki_download._MAX_PATH_CHARS)
+        (deep / deep_name).write_bytes(b"%PDF-1.4")
+        self.assertTrue((deep / deep_name).is_file())

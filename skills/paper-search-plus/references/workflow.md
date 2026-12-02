@@ -4,7 +4,7 @@
 
 ## 检索阶段
 
-在任务目录准备 UTF-8 `search-plan.json`。提供 `topic`、`question`、`scope` 和 `providers`。每个库的 `queries` 按执行顺序排列，`id` 唯一，`parameters` 与该库的 [工具登记](../providers.json) 一致。知网可用 `details_limit` 指定需核对的不同题录数。WoS 用 `document_types` 请求题录类型核验，或用 `include_details` 读取摘要。把范围、方法、工况和关键指标拆成多个检索轮。
+在任务目录准备 UTF-8 `search-plan.json`。提供 `topic`、`question`、`scope` 和 `providers`。每个库的 `queries` 按执行顺序排列，`id` 唯一，`parameters` 与该库的 [工具登记](../providers.json) 一致。知网可用 `details_limit` 指定需核对的不同题录数，但**默认值是 0**：列表页已有题名、作者、期刊、年份、被引和详情链接，足够初筛，检索阶段不再盲目刷几十篇详情页（这是把风控抬升到点选文字的主因）。需要补充摘要或 DOI 时，精选后再用 `scaffold-selection --details` 只对入选篇目按需拉取。WoS 用 `document_types` 请求题录类型核验，或用 `include_details` 读取摘要。把范围、方法、工况和关键指标拆成多个检索轮。
 
 宽题用 `directions` 列出主要方向，每条查询用 `direction` 标注归属。每个启用的库都需要覆盖各方向。备选查询优先留在原方向。知网每轮选择一个 `source_index`，可多轮分别查 EI 和北大核心等分面。WoS 按核心合集索引与时间排序查找。下载目标按方向估计，避免用一个全题总数量压缩方向覆盖。
 
@@ -27,7 +27,9 @@
 
 `fallback_for` 引用前面已定义的查询。在候选不足、查询失败或样本与请求排序矛盾时执行补查。保留已跑完的查询，可附加检索轮或提高知网详情上限。检查报告中的网站命中、候选读取、数量、来源筛选和年份冲突。
 
-续办优先处理中断的检索。知网安全验证暂停跨进程保留。用户明确要求恢复后，先用知网 MCP 的恢复工具或运行 `provider.py cnki resume_after_verification`（stdin 传入 `{}`），再从同一报告续办。遇到站点拒绝访问时，保留该库的检查点；访问权限恢复后，可在 `search` 阶段加 `--retry-blocked` 重试对应查询。交付阶段也会沿用仍待验证的站点状态。
+续办优先处理中断的检索。知网安全验证的暂停标记只做短冷却：45 秒起，连续触发才翻倍（上限 300 秒），冷却过期后下一个新请求会自动重新探测，**不需要人工先喊「恢复」**。只有 `verification_required` 且 `retry_after_seconds` 很短（刚触发后的 8 秒内）或人工正在处理验证页时才需要稍等；用户明确要求立刻恢复时仍可用知网 MCP 的恢复工具或 `provider.py cnki resume_after_verification`（stdin 传入 `{}`），返回 `resumed` 或 `not_paused` 后从同一报告续办。遇到站点拒绝访问时，保留该库的检查点；访问权限恢复后，可在 `search` 阶段加 `--retry-blocked` 重试对应查询。交付阶段也会沿用仍待验证的站点状态。
+
+若工作流运行在非交互隐藏桌面（沙箱终端 `interactive_desktop: false`），知网检索会在连接前直接跳过并写入 `environment.status = "non_interactive_desktop"`，避免反复在沙箱里启动弹不出窗口的浏览器。改用宿主的 `cnki-local` / `wos-local` 工具完成该库，或先在交互桌面启动常驻服务（`python mcp/cnki/server.py --http 8848`、`wos_archive.py --http 8849`）；端点登记在 `~/.paper-search-plus/resident.json`，`provider.py` 会自动附着，也可用 `PSP_CNKI_HTTP_URL` / `PSP_WOS_HTTP_URL` 直接指定。
 
 ## 交付阶段
 
@@ -37,7 +39,10 @@
 
 ```sh
 python -X utf8 skills/paper-search-plus/scripts/workflow.py scaffold-selection --report search-report.json --output selection.json
+python -X utf8 skills/paper-search-plus/scripts/workflow.py scaffold-selection --report search-report.json --output selection.json --details
 ```
+
+加 `--details` 时只对已入选的知网记录按需拉详情（每篇间隔 `PSP_DETAILS_INTERVAL=5` 秒，最多 `PSP_CNKI_DETAILS_MAX=12` 篇），补齐 DOI、摘要、卷期页码后再人工复核。这是把「详情页访问量」从几十篇压到精选几篇的关键，不会再把检索阶段的风控抬升到点选文字。
 
 各方向的默认全文目标取首次入选数，补选时保留这个目标。用户指定各方向篇数时，用 `full_text_targets` 按方向填写目标。补查后仍缺原文的题录继续列出。
 

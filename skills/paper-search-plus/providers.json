@@ -44,7 +44,10 @@
       },
       "login_status": {
         "tool": "cnki_login_status",
-        "parameters": []
+        "parameters": [
+          "probe",
+          "captcha_wait"
+        ]
       },
       "resume_after_verification": {
         "tool": "cnki_resume_after_verification",

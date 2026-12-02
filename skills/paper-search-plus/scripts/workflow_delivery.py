@@ -15,10 +15,10 @@ from urllib.parse import quote
 import pymupdf
 
 from provider import (
-    INTERACTIVE_WAIT, PAUSED, incomplete_sources, connect, finish_cnki_login,
+    CNKI_CAPTCHA_WAIT, INTERACTIVE_WAIT, PAUSED, incomplete_sources, connect, finish_cnki_login,
     invoke, retry_after, wait_for_cnki_verification,
 )
-from wos_delivery import delivery_stem, pdf_matches
+from wos_delivery import delivery_path, pdf_matches
 
 ARCHIVE_FIELDS = ("title", "authors", "year", "source", "url", "item_type", "doi", "abstract",
                   "volume", "issue", "pages")
@@ -387,7 +387,8 @@ async def download(paper, source_dir, provider_call, paused):
     if url := paper["database_urls"].get("cnki"):
         if "cnki" not in paused:
             result = await attempt("cnki", "download", {"detail_url": url, "title": paper["title"],
-                                                       "output_dir": str(source_dir), "captcha_wait": INTERACTIVE_WAIT})
+                                                       "output_dir": str(source_dir),
+                                                       "captcha_wait": CNKI_CAPTCHA_WAIT})
             if result:
                 return result
             cnki_status = attempts[-1]
@@ -486,8 +487,8 @@ async def deliver(selection, report, directory, project, config_path, providers,
 
     def export_record(paper):
         item = items.setdefault(record_id(paper), {})
-        stem = delivery_stem(paper["title"], paper.get("doi") or sha256(record_id(paper).encode()).hexdigest())
-        target = directory / "ris" / (stem + ".ris")
+        doi_or_id = paper.get("doi") or sha256(record_id(paper).encode()).hexdigest()
+        target = delivery_path(directory / "ris", paper["title"], ".ris", doi_or_id)
         if previous_ris := item.get("ris_path"):
             previous_path = (directory / previous_ris).resolve()
             if previous_path.parent == (directory / "ris").resolve() and previous_path.is_file():

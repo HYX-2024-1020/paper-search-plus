@@ -44,6 +44,29 @@ Linux 可能需要按 Playwright 的提示安装系统依赖。MCP 运行时使�
 
 示例请求：**用论文强化搜索，只查 Web of Science 核心合集，精选 5 篇关于虚拟现实近眼显示的 2022 年以来论文。**
 
+## 更新与同步
+
+合并 PR 后仓库里的 `skills/paper-search-plus/` 不会自动进入宿主技能目录，Agent 因此会继续运行旧版脚本。用幂等同步脚本代替手工复制：
+
+```sh
+python -X utf8 scripts/sync_skill.py            # 同步到 ~/.gemini、~/.dsh、~/.codex 下的 skills/paper-search-plus
+python -X utf8 scripts/sync_skill.py --check    # 只检查，安装目录落后时返回码 1
+python -X utf8 scripts/sync_skill.py --target D:/skills/paper-search-plus --clean
+```
+
+脚本按内容哈希增量复制（未变化的文件不重写），写入 `SKILL_BUILD.json` 构建戳（含源提交、时间与逐文件哈希）。安装目录里缺少或对不上构建戳时，`workflow.py` 会在启动时提示「安装目录未同步」。在仓库检出内直接运行属于开发态，不会提示。
+
+## 常驻服务（沙箱 / 隐藏桌面）
+
+知网和 WoS 的人工验证窗口必须出现在交互桌面上。若 CLI 运行在非交互隐藏桌面（如沙箱终端返回 `interactive_desktop: false`），在沙箱里另起的浏览器永远弹不出窗口，还会抢占 `PROFILE_DIR`。让服务常驻在交互桌面：
+
+```sh
+python -X utf8 mcp/cnki/server.py --http 8848
+python -X utf8 skills/paper-search-plus/scripts/wos_archive.py --http 8849
+```
+
+端点写入 `~/.paper-search-plus/resident.json`；`provider.py`、`workflow.py` 检测到后通过 streamable-HTTP 附着同一进程，不再另起子进程。也可用 `PSP_CNKI_HTTP_URL` / `PSP_WOS_HTTP_URL` 直接指定端点。
+
 ## 登录与存储
 
 - 知网通过 `cnki_open_login_page` 打开浏览器，由使用者完成机构登录或人工验证。可在 `mcp/cnki/.env`（参考 [模板](mcp/cnki/.env.example)）覆盖持久化浏览器目录、Cookie 文件和下载暂存位置。知网入口的滑块拼图默认自动通过（`CNKI_AUTO_CAPTCHA=1`），通过后通行 Cookie 保存在 `PROFILE_DIR`，后续检索不再触发验证；只有点选文字等自动验证不适用的形态才转人工。
@@ -57,6 +80,7 @@ Linux 可能需要按 Playwright 的提示安装系统依赖。MCP 运行时使�
 ```sh
 python -X utf8 skills/paper-search-plus/scripts/provider.py cnki check
 python -X utf8 skills/paper-search-plus/scripts/provider.py wos check
+python -X utf8 scripts/sync_skill.py --check
 ```
 
 需要按多个方向检索、按数据库来源类别和时间筛选，并输出清单、RIS、全文与 Zotero 专题集合时，使用 [工作流说明](skills/paper-search-plus/references/workflow.md)。它接受 Codex 配置或通用 stdio JSON，并用同一个报告从待办续跑。更新到本版后重新执行安装步骤中的 `pip install -e ./mcp/cnki`，以获得系统凭据库支持。

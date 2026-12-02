@@ -82,11 +82,12 @@ def _basic_query_from_professional(query: str) -> str | None:
     return " ".join(term.strip() for term in terms if term.strip()) or None
 
 
-async def _expand_source_group(page) -> bool:
+async def _expand_source_group(page, force: bool = False) -> bool:
     """展开「来源类别」分面分组，触发站点异步加载该组选项。
 
     切换到「学术期刊」等单库视图后，来源类别分组会被清空并折叠，
-    只有点开分组标题才会重新拉取选项。
+    只有点开分组标题才会重新拉取选项。`force=True` 时即使已有选项也点一次
+    （用于选项存在但整组仍折叠、input 不可见的情形）。
     """
     toggle = page.locator('dl[groupid="LYBSM"] dt').first
     if not await toggle.count():
@@ -103,7 +104,7 @@ async def _expand_source_group(page) -> bool:
         }""")
     except Exception:
         return False
-    if not empty:
+    if not empty and not force:
         return True
     try:
         await toggle.click(timeout=4000)
@@ -155,32 +156,63 @@ async def _apply_source_category(page, category):
     checkbox = checkbox_locator()
     expanded = False
     for attempt in range(40):
-        if await checkbox.count() == 1:
+        if await checkbox.count() >= 1:
             break
         if await _detect_captcha(page):
             return {"status": "verification_required", "label": category}
         if not expanded and attempt in (4, 10, 18):
             expanded = await _expand_source_group(page)
         await asyncio.sleep(0.25)
-    if await checkbox.count() != 1:
+    if await checkbox.count() == 0:
         # Some views expose the option through its associated label.
         label = re.compile(r"^(?:" + "|".join(map(re.escape, aliases)) + r")(?:\s*\([\d,]+\))?$")
         checkbox = page.get_by_role("checkbox", name=label)
         for _ in range(12):
-            if await checkbox.count() == 1:
+            if await checkbox.count() >= 1:
                 break
             await asyncio.sleep(0.25)
-    if await checkbox.count() != 1:
+    matches = await checkbox.count()
+    if matches == 0:
         return {"status": "source_filter_unavailable", "label": category,
                 "diagnostics": await _source_filter_diagnostics(page)}
+    if matches > 1:
+        # 同一分面会同时渲染「CSSCI」与「CSSCI来源期刊」两个 checkbox，
+        # 多匹配会让 Locator 进入 strict mode 而点不动；优先精确 title，其次取第一个。
+        exact = page.locator(f'input[type=checkbox][title="{category}"]')
+        checkbox = exact if await exact.count() == 1 else checkbox.first
     if await checkbox.is_checked():
         return {"status": "confirmed", "label": category, "basis": "site_checkbox"}
     before = await _result_signature(page)
     anchor = checkbox.locator("..").locator("a").first
-    if await anchor.count() and await anchor.is_visible():
-        await anchor.click(timeout=4000)
-    else:
-        await checkbox.check(timeout=4000)
+    parent = checkbox.locator("..").first
+    click_error = ""
+    try:
+        if not await checkbox.is_visible():
+            # 分组折叠时 input 存在但不可见；先滚动到可视区，再尝试展开分组。
+            try:
+                await checkbox.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+            if not await checkbox.is_visible():
+                await _expand_source_group(page, force=True)
+                await asyncio.sleep(0.3)
+        # 依次尝试：可见的 <a>、可见的父元素、可见的 input、最后 DOM click。
+        for locator, action in ((anchor, "click"), (parent, "click"), (checkbox, "check")):
+            try:
+                if not await locator.count() or not await locator.is_visible():
+                    continue
+                if action == "check":
+                    await checkbox.check(timeout=4000)
+                else:
+                    await locator.click(timeout=4000)
+                break
+            except Exception as error:  # noqa: BLE001
+                click_error = f"{type(error).__name__}: {error}"[:140]
+        else:
+            # CNKI 的分面项是自定义样式的隐藏 input，DOM click 也能触发 change。
+            await checkbox.evaluate("el => el.click()")
+    except Exception as error:  # noqa: BLE001
+        click_error = click_error or f"{type(error).__name__}: {error}"[:140]
     checked_after_click = None
     after = before
     for _ in range(24):
@@ -200,6 +232,7 @@ async def _apply_source_category(page, category):
         await asyncio.sleep(0.25)
     return {"status": "source_filter_unconfirmed", "label": category,
             "checked_after_click": checked_after_click,
+            "click_error": click_error,
             "before_total": (before[0], len(before[1])),
             "after_total": (after[0], len(after[1])),
             "diagnostics": await _source_filter_diagnostics(page)}

@@ -13,10 +13,17 @@ import tomllib
 
 SKILL = Path(__file__).resolve().parents[1]
 INTERACTIVE_WAIT = 30
+# 知网验证窗口的人工观察时间：太短会把「人刚开始点」当成「已暂停」。
+CNKI_CAPTCHA_WAIT = int(os.environ.get("PSP_CNKI_CAPTCHA_WAIT", "75"))
 PROFILE_IN_USE_WAIT = 30
 PAUSED = {"verification_required", "search_interrupted_by_verification",
           "institutional_login_pending", "cnki_login_pending", "rate_limited",
-          "zotero_authorization_required", "profile_in_use"}
+          "zotero_authorization_required", "profile_in_use", "non_interactive_desktop"}
+# 常驻服务（HTTP 传输）的发现文件：沙箱隐藏桌面里启动的 stdio MCP 无法弹窗，
+# 改为附着到用户交互桌面中已经跑着的同一个服务进程。
+RESIDENT_FILE = Path(os.environ.get("PSP_RESIDENT_FILE")
+                     or Path.home() / ".paper-search-plus" / "resident.json")
+_HTTP_ENV = {"cnki-local": "PSP_CNKI_HTTP_URL", "wos-local": "PSP_WOS_HTTP_URL"}
 
 
 def incomplete_sources(report):
@@ -95,9 +102,41 @@ def server_config(server: str, project: Path | None, config_path: Path | None = 
     raise ValueError(f"MCP service {server} is not configured in Antigravity or Codex")
 
 
+def resident_endpoint(server: str) -> dict | None:
+    """返回常驻服务端点（HTTP 传输）。存在时优先附着，不再另起 stdio 子进程。"""
+    env_name = _HTTP_ENV.get(server)
+    if env_name and (url := os.environ.get(env_name, "").strip()):
+        return {"url": url, "source": f"env:{env_name}"}
+    try:
+        data = json.loads(RESIDENT_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    entry = data.get(server) if isinstance(data, dict) else None
+    if isinstance(entry, str) and entry.strip():
+        return {"url": entry.strip(), "source": str(RESIDENT_FILE)}
+    if isinstance(entry, dict) and str(entry.get("url") or "").strip():
+        headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else None
+        return {"url": str(entry["url"]).strip(), "headers": headers,
+                "source": str(RESIDENT_FILE)}
+    return None
+
+
 @asynccontextmanager
 async def connect(server, project, config_path=None):
     from mcp import ClientSession, StdioServerParameters
+
+    endpoint = resident_endpoint(server)
+    timeout = timedelta(seconds=600)
+    if endpoint:
+        from mcp.client.streamable_http import streamablehttp_client
+        print(f"[{server}] 附着常驻服务 {endpoint['url']}（{endpoint.get('source')}）",
+              file=sys.stderr, flush=True)
+        async with streamablehttp_client(endpoint["url"], headers=endpoint.get("headers")) as (read, write, _):
+            async with ClientSession(read, write, read_timeout_seconds=timeout) as client:
+                await client.initialize()
+                yield client
+        return
+
     from mcp.client.stdio import stdio_client
 
     config, launch_root = server_config(server, project, config_path)
@@ -155,12 +194,12 @@ async def wait_for_cnki_verification(result, call_cnki):
             or result.get("verification_waited")):
         return False
     print("知网等待原窗口人工验证。再次跳回验证页会停止。", file=sys.stderr, flush=True)
-    for _ in range(INTERACTIVE_WAIT):
+    for _ in range(CNKI_CAPTCHA_WAIT):
         await asyncio.sleep(1)
         state = await call_cnki("resume_after_verification", {"continue_once": True})
         if state.get("status") == "resumed":
             return True
-        if state.get("status") != "verification_required":
+        if state.get("status") not in {"verification_required", "verification_page_closed"}:
             break
     return False
 

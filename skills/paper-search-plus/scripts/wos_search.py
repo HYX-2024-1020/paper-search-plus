@@ -422,10 +422,34 @@ async def _extract_full_record_data(page, record):
             const meta = document.querySelector('meta[name="citation_title" i]');
             return meta ? (meta.getAttribute('content') || '').trim() || null : null;
         })();
+        const oaPattern = /open access|free (?:published|accepted|submitted) article|free full text|free to read/i;
         const oaLinks = [...document.querySelectorAll('app-full-record-links a, app-full-record-links button')]
             .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
-            .filter(t => /free full text|free published|free accepted|free submitted|open access/i.test(t));
+            .filter(t => oaPattern.test(t));
         const oaBadges = readAll('[data-ta*="openAccess" i], [data-ta*="openaccess" i], .open-access-label, .openAccess');
+        // OUP 等 Gold OA 出版商的徽章不一定落在 app-full-record-links 内，
+        // 可能出现在标题下方或右侧栏；按整段文本兜底识别。
+        const oaRegions = ['app-full-record-links', 'app-record-header', '.record-header',
+                           'app-jcr-sidenav', '.stacked-menu']
+            .map(sel => document.querySelector(sel))
+            .filter(Boolean)
+            .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
+            .filter(Boolean);
+        const oaRegionLabels = oaRegions
+            .flatMap(text => text.match(/(?:Open Access|Free Published Article[^.;]{0,40}|Free Accepted Article[^.;]{0,40}|Free Full Text|Free to Read)/gi) || [])
+            .map(t => t.replace(/\\s+/g, ' ').trim());
+        const oaMeta = (() => {
+            const values = [];
+            for (const selector of ['meta[name="citation_oa" i]', 'meta[name="dc.rights" i]',
+                                    'meta[name="citation_rights" i]']) {
+                const meta = document.querySelector(selector);
+                const content = meta ? (meta.getAttribute('content') || '').trim() : '';
+                if (content && /open access|creativecommons|cc[- ]by|gold/i.test(content)) {
+                    values.push(content.slice(0, 80));
+                }
+            }
+            return values;
+        })();
         return {
             title: readFirst(['[data-ta="FullRTa-fullRecordtitle-0"]', 'h1.title', '.title.text--large']),
             title_meta: metaTitle,
@@ -443,7 +467,7 @@ async def _extract_full_record_data(page, record):
             abstract: readAbstract(),
             editions: editions,
             jcr_editions: jcrEditions,
-            oa_labels: [...new Set([...oaLinks, ...oaBadges])],
+            oa_labels: [...new Set([...oaLinks, ...oaBadges, ...oaRegionLabels, ...oaMeta])],
         };
     }""")
 
@@ -470,6 +494,12 @@ async def _extract_full_record_data(page, record):
     index_codes = _extract_index_codes(raw_editions) or _extract_index_codes(dom.get("jcr_editions") or [])
     doc_type = "; ".join(dict.fromkeys(dom.get("document_types") or [])) or field("Document Type")
     oa_labels = list(dict.fromkeys((record.get("open_access_labels") or []) + (dom.get("oa_labels") or [])))
+    # 详情页没有渲染开放获取徽章时，用 DOI 回查 OpenAlex，避免与列表页结论冲突。
+    oa_fallback: dict = {}
+    if not oa_labels and doi_val:
+        oa_fallback = await _open_access_from_openalex(doi_val)
+        if oa_fallback.get("is_oa"):
+            oa_labels = [f"OpenAlex: {oa_fallback.get('oa_status') or 'open'}"]
 
     resolved_title = (usable_title(record.get("title"))
                       or usable_title(dom.get("title"))
@@ -496,6 +526,7 @@ async def _extract_full_record_data(page, record):
         "abstract": _clean_wos_abstract(dom.get("abstract"), body),
         "open_access": bool(oa_labels) or bool(record.get("open_access")),
         "open_access_labels": oa_labels,
+        "oa_status": oa_fallback.get("oa_status") or record.get("oa_status"),
     })
 
 
@@ -516,6 +547,37 @@ async def _title_from_openalex(doi: str | None) -> str | None:
             return usable_title((response.json() or {}).get("title"))
     except (httpx.HTTPError, ValueError):
         return None
+
+
+_OA_STATUS_CACHE: dict[str, dict] = {}
+
+
+async def _open_access_from_openalex(doi: str | None) -> dict:
+    """按 DOI 读取 OpenAlex 的开放获取状态，作为详情页徽章缺失时的兜底证据。
+
+    实测 OUP 的 Gold OA 条目在 WoS 单 UT 详情页不渲染开放获取徽章
+    （`app-full-record-links` 为空），但 OpenAlex 明确给出 `oa_status: gold`，
+    这里用它补齐 `open_access`，避免同一篇在列表页与详情页给出相反结论。
+    """
+    if not doi:
+        return {}
+    key = doi.casefold()
+    if key in _OA_STATUS_CACHE:
+        return _OA_STATUS_CACHE[key]
+    result: dict = {}
+    try:
+        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+            response = await client.get(
+                "https://api.openalex.org/works/https://doi.org/" + quote(doi, safe="/"))
+            response.raise_for_status()
+            info = (response.json() or {}).get("open_access") or {}
+        if info.get("is_oa"):
+            result = {"is_oa": True, "oa_status": info.get("oa_status") or "open",
+                      "oa_url": info.get("oa_url")}
+    except (httpx.HTTPError, ValueError):
+        result = {}
+    _OA_STATUS_CACHE[key] = result
+    return result
 
 
 async def wait_for_search_form(page, session, login_wait):
