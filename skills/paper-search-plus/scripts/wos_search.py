@@ -606,11 +606,20 @@ async def wait_for_search_form(page, session, login_wait):
     routed = False
     requested_form = False
     foreground = False
-    form = page.locator(
-        "#search-option-0, input[data-ta='search-criteria-input'], "
-        "app-smart-search, button[data-ta='search-button'], "
-        "app-header, header a[href*='/wos/']"
+    primary_form = page.locator("#search-option-0")
+    alt_form = page.locator(
+        "input[data-ta='search-criteria-input'], app-smart-search, "
+        "button[data-ta='search-button'], app-header, header a[href*='/wos/']"
     ).first
+
+    async def _form_visible() -> bool:
+        if await primary_form.is_visible():
+            return True
+        try:
+            return bool(await alt_form.is_visible())
+        except (BrowserError, TypeError, AttributeError):
+            return False
+
     while True:
         location = urlsplit(page.url)
         if location.hostname != WOS_HOST:
@@ -643,7 +652,7 @@ async def wait_for_search_form(page, session, login_wait):
                 return {"status": "institutional_login_pending", "host": location.hostname,
                         "waited_seconds": login_wait, "window_foreground_confirmed": foreground}
             ready_until = loop.time() + 30
-        elif await form.is_visible():
+        elif await _form_visible():
             if login_until is not None or session.get("resuming"):
                 await minimize_window(page)
             return None

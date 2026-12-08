@@ -475,22 +475,28 @@ async def pause_for_verification(page):
     _repeated_redirect = False
     _verification_trace = [_trace_entry("detected", getattr(page, "url", "") or "")]
     left_challenge = False
+    left_at = 0.0
     repeat_count = 0
 
     def navigated(frame):
-        nonlocal left_challenge, repeat_count
+        nonlocal left_challenge, left_at, repeat_count
         global _pending_listener, _last_navigation, _repeat_task, _repeated_redirect
         if frame != page.main_frame or page is not _pending_page:
             return
-        _last_navigation = asyncio.get_running_loop().time()
+        now = asyncio.get_running_loop().time()
+        _last_navigation = now
         _verification_trace.append(_trace_entry("navigated", frame.url))
         if not verification_url(frame.url):
             left_challenge = True
+            left_at = now
         elif left_challenge:
             repeat_count += 1
-            # 交互桌面下，首次自动滑块回跳保留窗口置前交给人工处理；
-            # 连续回跳 >= 2 次或非交互桌面时再判定死循环并关闭该页。
-            if is_interactive_desktop() and repeat_count < 2:
+            # 交互桌面下，刚离开验证页不足 2 秒的瞬时回弹（且尚未进入恢复阶段）保留窗口给人工处理；
+            # 连续回跳 >= 2 次、已过 2 秒或非交互桌面时再判定死循环并关闭该页。
+            if (is_interactive_desktop() and repeat_count < 2
+                    and (now - left_at) < 2.0 and not _silent_after_resume
+                    and urlsplit(frame.url).path.rstrip("/") == urlsplit(getattr(page, "url", "") or "").path.rstrip("/")
+                    and "/AdvSearch" not in (_verification_trace[-2].get("path") or "")):
                 left_challenge = False
                 _verification_trace.append(_trace_entry("repeated_redirect_kept_for_manual", frame.url))
                 return

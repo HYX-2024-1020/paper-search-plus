@@ -72,18 +72,20 @@ class LiveE2EFixTests(unittest.IsolatedAsyncioTestCase):
 
         page = Mock()
         page.url = "https://www.webofscience.com/wos/woscc/smart-search"
-        form_first = Mock()
-        form_first.is_visible = AsyncMock(return_value=True)
-        loc = Mock()
-        loc.first = form_first
-        page.locator.return_value = loc
+        primary = Mock()
+        primary.is_visible = AsyncMock(return_value=False)
+        alt_first = Mock()
+        alt_first.is_visible = AsyncMock(return_value=True)
+        alt = Mock()
+        alt.first = alt_first
+        page.locator.side_effect = lambda sel: primary if sel == "#search-option-0" else alt
 
         session = {"resuming": False, "keep_open": False}
         failure = await wos_search.wait_for_search_form(page, session, login_wait=10)
         self.assertIsNone(failure)
-        selector = page.locator.call_args[0][0]
-        self.assertIn("app-smart-search", selector)
-        self.assertIn("app-header", selector)
+        selectors = [call.args[0] for call in page.locator.call_args_list]
+        self.assertIn("#search-option-0", selectors)
+        self.assertTrue(any("app-smart-search" in s for s in selectors))
 
     async def test_cnki_pause_keeps_window_on_first_repeat_in_interactive_desktop(self):
         from cnki import verification
