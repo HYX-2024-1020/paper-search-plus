@@ -475,9 +475,10 @@ async def pause_for_verification(page):
     _repeated_redirect = False
     _verification_trace = [_trace_entry("detected", getattr(page, "url", "") or "")]
     left_challenge = False
+    repeat_count = 0
 
     def navigated(frame):
-        nonlocal left_challenge
+        nonlocal left_challenge, repeat_count
         global _pending_listener, _last_navigation, _repeat_task, _repeated_redirect
         if frame != page.main_frame or page is not _pending_page:
             return
@@ -486,6 +487,13 @@ async def pause_for_verification(page):
         if not verification_url(frame.url):
             left_challenge = True
         elif left_challenge:
+            repeat_count += 1
+            # 交互桌面下，首次自动滑块回跳保留窗口置前交给人工处理；
+            # 连续回跳 >= 2 次或非交互桌面时再判定死循环并关闭该页。
+            if is_interactive_desktop() and repeat_count < 2:
+                left_challenge = False
+                _verification_trace.append(_trace_entry("repeated_redirect_kept_for_manual", frame.url))
+                return
             _repeated_redirect = True
             _verification_trace.append(_trace_entry("repeated_redirect_stopped", frame.url))
             page.remove_listener("framenavigated", navigated)

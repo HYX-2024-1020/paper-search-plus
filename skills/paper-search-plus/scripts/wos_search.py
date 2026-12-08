@@ -462,7 +462,14 @@ async def _extract_full_record_data(page, record):
             pages: readOne('[data-ta="FullRTa-pageNo"], [data-ta="FullRTa-pages"]'),
             article_number: readOne('[data-ta="FullRTa-articleNumberValue"], [data-ta="FullRTa-articleNumber"]'),
             pubdate: readOne('[data-ta="FullRTa-pubdate"]'),
-            doi: readOne('[data-ta="FullRTa-DOI"]'),
+            doi: (() => {
+                const raw = readFirst(['[data-ta="FullRTa-DOI"]', '[data-ta="FullRTa-doi"]', '[data-ta*="DOI" i]']);
+                if (raw) return raw;
+                const link = document.querySelector('a[href*="doi.org/10."]');
+                if (link) return link.getAttribute('href') || link.innerText || null;
+                const meta = document.querySelector('meta[name="citation_doi" i], meta[name="dc.identifier" i]');
+                return meta ? (meta.getAttribute('content') || '').trim() || null : null;
+            })(),
             document_types: docTypes,
             abstract: readAbstract(),
             editions: editions,
@@ -486,9 +493,20 @@ async def _extract_full_record_data(page, record):
     )
     raw_authors = authors_match[1].strip().split("\n")[0] if authors_match else None
     authors_list = dom.get("authors_standard") or parse_wos_authors(raw_authors) or dom.get("authors_display") or []
-    doi_dom = dom.get("doi")
-    doi_match = re.search(r"(?m)^DOI\s*(10\.\d+/\S+)", body)
-    doi_val = doi_dom if (doi_dom and re.fullmatch(r"10\.\d+/\S+", doi_dom)) else (doi_match[1] if doi_match else None)
+    def _extract_doi(text: str | None) -> str | None:
+        if not text:
+            return None
+        match = re.search(r"(10\.\d{4,9}/[^\s\"'<>]+)", text)
+        if not match:
+            return None
+        return match.group(1).rstrip(".,;:)]>")
+
+    doi_dom = _extract_doi(dom.get("doi"))
+    doi_match = re.search(
+        r"(?mi)^DOI\s*:?\s*(?:\n\s*)?(?:https?://(?:dx\.)?doi\.org/)?(10\.\d{4,9}/[^\s,;]+)",
+        body,
+    )
+    doi_val = doi_dom or (_extract_doi(doi_match[1]) if doi_match else None)
     year = re.search(r"\b(?:19|20)\d{2}\b", date or "")
     raw_editions = dom.get("editions") or ([field("Web of Science Index")] if field("Web of Science Index") else [])
     index_codes = _extract_index_codes(raw_editions) or _extract_index_codes(dom.get("jcr_editions") or [])
@@ -588,7 +606,11 @@ async def wait_for_search_form(page, session, login_wait):
     routed = False
     requested_form = False
     foreground = False
-    form = page.locator("#search-option-0")
+    form = page.locator(
+        "#search-option-0, input[data-ta='search-criteria-input'], "
+        "app-smart-search, button[data-ta='search-button'], "
+        "app-header, header a[href*='/wos/']"
+    ).first
     while True:
         location = urlsplit(page.url)
         if location.hostname != WOS_HOST:
@@ -627,6 +649,7 @@ async def wait_for_search_form(page, session, login_wait):
             return None
         elif location.path != "/wos/woscc/basic-search" and not requested_form:
             requested_form = True
+            ready_until = loop.time() + 30
             response = await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=90000)
             if failure := response_failure(response):
                 return failure
