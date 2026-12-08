@@ -36,6 +36,7 @@ FULL_TEXT_STATUS = {
 ACCESS_CLASSIFICATION_LABELS = {
     "paywall_or_no_access": "出版商付费墙或无订阅权限",
     "oa_unresolved": "检测到开放获取但暂未解析直链",
+    "oa_download_failed": "检测到开放获取候选但下载失败",
     "bot_challenge_blocked": "出版商站点触发人机校验已停止",
 }
 
@@ -103,7 +104,7 @@ def ris(paper):
     citation = [("TY", RIS_TYPES[paper["item_type"]]), ("TI", paper["title"])]
     citation.extend(("AU", name) for name in paper["authors"])
     database_urls = paper.get("database_urls", {})
-    if match := re.search(r"/full-record/(WOS:\d+)(?:[/?#]|$)", database_urls.get("wos", "")):
+    if match := re.search(r"/full-record/(WOS:[A-Za-z0-9]+)(?:[/?#]|$)", database_urls.get("wos", "")):
         citation.extend([("DB", "Web of Science Core Collection"), ("AN", match[1])])
     if database_urls.get("cnki"):
         citation.append(("DB", "CNKI"))
@@ -395,7 +396,7 @@ async def download(paper, source_dir, provider_call, paused):
         else:
             cnki_status = {"status": "cnki_waiting_on_previous_record"}
     wos_status = None
-    if match := re.search(r"/full-record/(WOS:\d+)(?:[/?#]|$)", paper["database_urls"].get("wos", "")):
+    if match := re.search(r"/full-record/(WOS:[A-Za-z0-9]+)(?:[/?#]|$)", paper["database_urls"].get("wos", "")):
         if "wos" not in paused:
             result = await attempt("wos", "search", {"query": match[1], "field": "UT", "max_results": 1,
                                                        "output_dir": str(source_dir), "full_text": True,
@@ -608,8 +609,9 @@ async def deliver(selection, report, directory, project, config_path, providers,
                     continue
                 providers_of = {name for name in (paper.get("database_urls") or {})
                                 if name in {"cnki", "wos"}}
-                if providers_of and providers_of <= paused:
-                    # 该库处于暂停/待人工验证状态，明知下不到就不提升，避免清单与 Zotero 膨胀。
+                has_public_route = bool(paper.get("pdf_url") or normalized_doi(paper.get("doi")))
+                if providers_of and providers_of <= paused and not has_public_route:
+                    # 该库处于暂停/待人工验证状态且无 DOI/公开全文路径，明知下不到就不提升，避免清单与 Zotero 膨胀。
                     print(
                         f"[deliver reserve] skipped ({'/'.join(sorted(providers_of))} 暂停中): "
                         f"{paper['title'][:80]}",

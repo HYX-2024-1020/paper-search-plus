@@ -40,6 +40,47 @@ _CHALLENGE_MARKERS = (
 )
 
 
+_UNPAYWALL_EMAIL = os.getenv("UNPAYWALL_EMAIL", "paper-search-plus@users.noreply.github.com")
+_PDF_URL_RE = re.compile(
+    r"(?:\.pdf(?:[?#]|$)|(?:/pdf|/pdfft|/pdfdirect|/epdf|/stamp/stamp\.jsp|/stampPDF/getPDF\.jsp"
+    r"|blobtype=pdf|pdf=render|type=printable)(?:[/?#&]|$)"
+    r"|/bitstreams?/|/files/[^?#]+\.pdf|(?:[?&]download=1|/download(?:[/?#]|$)))",
+    re.I,
+)
+_ARXIV_ID_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([A-Za-z0-9.\-/]+?)(?:\.pdf)?(?:[?#]|$)", re.I)
+_ARXIV_DOI_RE = re.compile(r"^10\.48550/arxiv\.([A-Za-z0-9.\-]+)$", re.I)
+_FREE_LINK_HINT_RE = re.compile(
+    r"free|open\s*access|repository|pubmed\s*central|pmc|arxiv|zenodo|bitstream|\.pdf\b|pdfdirect|ptpmcrender",
+    re.I,
+)
+_CHALLENGE_PRONE_HOSTS = (
+    "www.sciencedirect.com", "sciencedirect.com", "doi.org", "dx.doi.org",
+    "linkinghub.elsevier.com", "www.tandfonline.com", "academic.oup.com",
+    "link.springer.com", "onlinelibrary.wiley.com",
+)
+
+
+def _derived_pdf_urls(url: str | None) -> list[str]:
+    """从已知学术站点的落地页或 DOI URL 推导直接 PDF 链接。"""
+    if not url:
+        return []
+    derived: list[str] = []
+    if match := _ARXIV_ID_RE.search(url):
+        derived.append(f"https://arxiv.org/pdf/{match.group(1)}.pdf")
+    if "onlinelibrary.wiley.com/doi/" in url and "/doi/pdfdirect/" not in url:
+        if match := re.search(r"(https://onlinelibrary\.wiley\.com/doi/)(?:full/|abs/|epdf/|pdf/)?(10\.\d+/[^?#]+)", url):
+            derived.append(f"{match.group(1)}pdfdirect/{match.group(2)}")
+    if "link.springer.com/article/" in url:
+        if match := re.search(r"https://link\.springer\.com/article/(10\.\d+/[^?#]+)", url):
+            derived.append(f"https://link.springer.com/content/pdf/{match.group(1).rstrip('/')}.pdf")
+    if "nature.com/articles/" in url and not url.rstrip("/").endswith(".pdf"):
+        if match := re.search(r"(https://www\.nature\.com/articles/[A-Za-z0-9._\-]+)", url):
+            derived.append(f"{match.group(1)}.pdf")
+    if "frontiersin.org/articles/" in url and "/full" in url:
+        derived.append(re.sub(r"/full(?:[?#].*)?$", "/pdf", url))
+    return derived
+
+
 def _looks_like_challenge_html(text: str) -> bool:
     sample = (text or "")[:12000].casefold()
     return any(marker in sample for marker in _CHALLENGE_MARKERS)
@@ -179,18 +220,21 @@ class ArticlePDFLinks(HTMLParser):
         elif tag == "link" and (fields.get("type") or "").lower() == "application/pdf":
             if fields.get("href"):
                 self.links.append(fields["href"].strip())
+        elif tag in ("iframe", "embed", "object"):
+            src = (fields.get("src") or fields.get("data") or "").strip()
+            media = (fields.get("type") or "").lower()
+            if src and not src.startswith(("javascript:", "about:", "data:")):
+                if "pdf" in media or _PDF_URL_RE.search(src):
+                    if self._same_site(src):
+                        self.links.append(src)
+                    elif resolved := urljoin(self.base_url, src):
+                        if resolved not in self.external_links:
+                            self.external_links.append(resolved)
         elif tag == "a":
             href = (fields.get("href") or "").strip()
             if not href or href.startswith(("#", "javascript:", "mailto:")):
                 return
-            lowered = href.lower()
-            if (lowered.endswith(".pdf")
-                    or re.search(r"(?:/pdf|/pdfft|blobtype=pdf|pdf=render)(?:[/?#]|$)", lowered)
-                    # 机构库/数据仓库的常见下载形态：DSpace bitstream（含 /bitstreams/）、
-                    # Pure /files/、Worktribe /download、Zenodo ?download=1。
-                    or re.search(r"/bitstreams?/", lowered)
-                    or re.search(r"/files/[^?#]+\.pdf", lowered)
-                    or re.search(r"(?:[?&]download=1|/download(?:[/?#]|$))", lowered)):
+            if _PDF_URL_RE.search(href):
                 if self._same_site(href):
                     self.body_links.append(href)
                 elif resolved := urljoin(self.base_url, href):
@@ -220,20 +264,54 @@ def _clean_doi(value: str | None) -> str | None:
     return cleaned or None
 
 
+_TITLE_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "via", "using",
+    "based", "over", "under", "between", "through", "towards", "toward", "about",
+    "its", "their", "our", "are", "was", "were", "all", "you", "need",
+})
+
+
+def _canonical_attempt_key(url: str) -> str:
+    """对同源等价 URL（如 arxiv.org/pdf/<id> 与 .pdf）归一化，避免重复下载大文件。"""
+    if match := _ARXIV_ID_RE.search(url):
+        return f"https://arxiv.org/pdf/{match.group(1).lower()}"
+    return url
+
+
+def _title_tokens(text: str) -> list[str]:
+    cleaned = unicodedata.normalize("NFKC", text or "").replace("\u00ad", "").casefold()
+    words = re.findall(r"[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}", cleaned)
+    return [w for w in words if w not in _TITLE_STOPWORDS]
+
+
 def pdf_matches(data, title, doi=None):
     if not data.startswith(b"%PDF-"):
         return False
     with pymupdf.open(stream=data, filetype="pdf") as doc:
         if doc.page_count == 0:
             return False
-        front = doc[0].get_text()
+        # 机构库或出版商 PDF 常在第 1 页加封面/版权声明页，核验前 2 页以防误拒合法全文。
+        front = "\n".join(doc[i].get_text() for i in range(min(2, doc.page_count)))
+    front = front.replace("\u00ad", "")
     def normalize(value):
         return re.sub(r"\W+", "", unicodedata.normalize("NFKC", value).casefold())
     normalized_title = normalize(title)
     clean_doi = _clean_doi(doi)
-    return ((bool(normalized_title) and normalized_title in normalize(front))
+    if ((bool(normalized_title) and normalized_title in normalize(front))
             or bool(clean_doi and re.search(re.escape(clean_doi) + r"(?=\s|$|[.,;:)\]>，。；）](?:\s|$))",
-                                            unicodedata.normalize("NFKC", front), re.IGNORECASE)))
+                                            unicodedata.normalize("NFKC", front), re.IGNORECASE))):
+        return True
+    # 预印本（arXiv 等）与正式发表版偶有增删副词/副标题的微调：
+    # 仅在标题+摘要头部区域做高阈值实义词核验，避开正文参考文献区误匹配。
+    title_words = list(dict.fromkeys(_title_tokens(title)))
+    if len(title_words) >= 4:
+        header_tokens = set(_title_tokens(front[:1000]))
+        matched = [w for w in title_words if w in header_tokens]
+        lead = title_words[:4]
+        lead_hits = sum(1 for w in lead if w in header_tokens)
+        if len(matched) / len(title_words) >= 0.75 and lead_hits >= 3:
+            return True
+    return False
 
 
 def save_verified_pdf(data, title, doi, destination):
@@ -290,24 +368,31 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                                  headers=_HTTP_HEADERS) as client:
         async def attempt(url, *, landing=False, depth=0):
             nonlocal challenge_seen
-            if not url or url in attempted or urlsplit(url).scheme != "https" or depth > 2:
+            canon = _canonical_attempt_key(url) if url else ""
+            if not url or url in attempted or canon in attempted or urlsplit(url).scheme != "https" or depth > 2:
                 return None
             attempted.add(url)
+            attempted.add(canon)
             html_page = False
             try:
                 async with client.stream("GET", url) as response:
                     if response.is_error:
                         errors.add(response.status_code)
                         return None
-                    attempted.add(str(response.url))
+                    final_url = str(response.url)
+                    attempted.add(final_url)
+                    attempted.add(_canonical_attempt_key(final_url))
+                    if "error429" in final_url.lower():
+                        errors.add(429)
+                        return None
                     content_type = response.headers.get("content-type", "").lower()
                     html_page = landing and "html" in content_type
                     if not html_page and "pdf" not in content_type and "octet-stream" not in content_type:
                         # 既不是落地页也不是 PDF，直接放弃，避免对错误内容长时间流式读取。
                         return None
-                    # 落地页 75 秒足够；PDF 可能是几十 MB 的慢链路（如 arXiv），给足预算，
-                    # 真正的停滞由 httpx 的分块读超时（20 秒）兜住。
-                    budget = 90 if html_page else 300
+                    # 落地页 75 秒足够；PDF 允许可配置预算（默认 180 秒），并用持续低速看门狗兜底。
+                    pdf_budget = int(os.getenv("PSP_PDF_TIMEOUT", "180"))
+                    budget = 90 if html_page else pdf_budget
                     data = bytearray()
                     started = time.monotonic()
                     async with asyncio.timeout(budget):
@@ -318,10 +403,15 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                                     break
                             elif (len(data) >= 5 and not data.startswith(b"%PDF-")) or len(data) > MAX_PDF_BYTES:
                                 break
-                            # 慢链路看门狗：25 秒内不足 128KB（<5KB/s）就放弃，别把整条流水线拖住。
-                            if not html_page and len(data) < 128_000 and time.monotonic() - started > 25:
+                            # 慢链路看门狗：前 25 秒不足 128KB，或 60 秒后平均速率仍低于 15KB/s，
+                            # 提前放弃并切换下一 OA 源（如 Springer/OSTI），避免单篇拖住整条流水线。
+                            elapsed = time.monotonic() - started
+                            if not html_page and (
+                                (elapsed > 25 and len(data) < 128_000)
+                                or (elapsed > 60 and len(data) / elapsed < 15_360)
+                            ):
                                 transport_errors.append(
-                                    f"SlowLink: {(urlsplit(url).hostname or url)} 25 秒内仅收到 {len(data) // 1024}KB")
+                                    f"SlowLink: {(urlsplit(url).hostname or url)} {int(elapsed)} 秒仅收到 {len(data) // 1024}KB")
                                 return None
                     if html_page:
                         html_text = data.decode(response.encoding or "utf-8", errors="replace")
@@ -334,14 +424,31 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                             resolved = urljoin(str(response.url), redirect_target)
                             if found := await attempt(resolved, landing=True, depth=depth + 1):
                                 return found
-                        # citation_pdf_url / 同域 bitstream 优先；跨域参考文献链接不再尝试。
-                        for link in dict.fromkeys(parser.links + parser.body_links[:4]):
-                            if link and (found := await attempt(_site_download_link(str(response.url), link), depth=depth + 1)):
-                                return found
+                        # citation_pdf_url / iframe / 同域 bitstream 优先；跨域参考文献链接不再尝试。
+                        for link in dict.fromkeys(parser.links + parser.body_links[:6]):
+                            if not link:
+                                continue
+                            resolved = _site_download_link(str(response.url), link)
+                            for candidate in dict.fromkeys(_derived_pdf_urls(resolved) + [resolved]):
+                                # IEEE stamp.jsp / Wiley epdf 等 PDF 壳页本身是 HTML，需要允许 landing=True 解析内嵌 iframe。
+                                is_shell = bool(re.search(r"/stamp/stamp\.jsp|/doi/epdf/", candidate, re.I))
+                                if found := await attempt(candidate, landing=is_shell, depth=depth + 1):
+                                    return found
                         return None
                     if len(data) <= MAX_PDF_BYTES and save_verified_pdf(bytes(data), title, doi, destination):
                         return {"full_text_status": "verified", "pdf_path": str(destination),
                                 "full_text_url": str(response.url), "verification_basis": "first_page_title_or_doi"}
+                    if data.startswith(b"%PDF-"):
+                        transport_errors.append(f"IdentityMismatch: {(urlsplit(str(response.url)).hostname or url)}")
+            except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                transport_errors.append(f"{type(error).__name__}: {str(error)[:100]}")
+                # 偶发 TCP/TLS 建连抖动：允许本轮内退避 1 秒重试一次（非死循环）。
+                if depth == 0:
+                    attempted.discard(url)
+                    attempted.discard(canon)
+                    await asyncio.sleep(1.0)
+                    return await attempt(url, landing=landing, depth=depth + 1)
+                return None
             except (httpx.HTTPError, pymupdf.FileDataError, RuntimeError, IndexError) as error:
                 transport_errors.append(f"{type(error).__name__}: {str(error)[:100]}")
                 return None
@@ -353,14 +460,33 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
         result = await attempt(publisher_url, landing=True)
         if result:
             return result
+        for derived in _derived_pdf_urls(publisher_url):
+            if result := await attempt(derived):
+                return result
+
+        def _norm_title(value: str | None) -> str:
+            return re.sub(r"\W+", "", unicodedata.normalize("NFKC", value or "").casefold())
+
+        oa_lookup = "doi_missing"
+        locations = []
         if doi:
+            # 1) arXiv DOI 直推：10.48550/arXiv.<id> 直接取官方 PDF，免去外部查询。
+            if arxiv_doi := _ARXIV_DOI_RE.match(doi):
+                arxiv_pdf = f"https://arxiv.org/pdf/{arxiv_doi.group(1)}.pdf"
+                is_oa = True
+                oa_status = "green"
+                _record_oa_candidate(arxiv_pdf)
+                if result := await attempt(arxiv_pdf):
+                    return result
+
+            # 2) OpenAlex by exact DOI
             try:
                 response = await client.get("https://api.openalex.org/works/https://doi.org/" + quote(doi, safe="/"))
                 response.raise_for_status()
                 work = response.json()
                 locations = work.get("locations") or []
                 oa_info = work.get("open_access") or {}
-                is_oa = bool(oa_info.get("is_oa"))
+                is_oa = is_oa or bool(oa_info.get("is_oa"))
                 oa_status = oa_info.get("oa_status") or ("oa" if is_oa else "closed")
                 raw_pmcid = (work.get("ids") or {}).get("pmcid") or ""
                 if match := re.search(r"(PMC\d+)", str(raw_pmcid), re.I):
@@ -372,25 +498,145 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
             except (httpx.HTTPError, KeyError, ValueError):
                 oa_lookup = "lookup_failed"
                 locations = []
-            for location in locations:
-                if location.get("is_oa"):
-                    is_oa = True
-                    pdf_u = location.get("pdf_url")
-                    _record_oa_candidate(pdf_u)
-                    result = await attempt(pdf_u)
-                    if result:
-                        return result
-            for location in locations:
-                if location.get("is_oa"):
-                    land_u = location.get("landing_page_url")
-                    if not pmcid and land_u and (match := re.search(r"\b(PMC\d+)\b", land_u, re.I)):
+        else:
+            # 无 DOI 时通过 OpenAlex 精确题名反查（只接受归一化题名完全一致的记录）。
+            try:
+                response = await client.get(
+                    "https://api.openalex.org/works",
+                    params={"search": title, "per-page": "5"},
+                    timeout=10,
+                )
+                response.raise_for_status()
+                target_norm = _norm_title(title)
+                for work in (response.json() or {}).get("results") or []:
+                    if not isinstance(work, dict):
+                        continue
+                    if _norm_title(work.get("title")) != target_norm:
+                        continue
+                    found_doi = _clean_doi(work.get("doi"))
+                    if found_doi and re.fullmatch(r"10\.\d+/\S+", found_doi):
+                        doi = found_doi
+                    locations = work.get("locations") or []
+                    oa_info = work.get("open_access") or {}
+                    is_oa = bool(oa_info.get("is_oa"))
+                    oa_status = oa_info.get("oa_status") or ("oa" if is_oa else "closed")
+                    raw_pmcid = (work.get("ids") or {}).get("pmcid") or ""
+                    if match := re.search(r"(PMC\d+)", str(raw_pmcid), re.I):
                         pmcid = match.group(1).upper()
-                    _record_oa_candidate(land_u)
-                    result = await attempt(land_u, landing=True)
-                    if result:
-                        return result
+                    oa_lookup = "title_matched"
+                    break
+            except (httpx.HTTPError, KeyError, ValueError):
+                oa_lookup = "title_lookup_failed"
 
-            # Official Europe PMC REST API: discovers OA PMCID & repository PDF/HTML links by exact DOI.
+        oa_direct_pdfs: list[str] = []
+        if is_oa and doi and doi.startswith("10.1007/"):
+            springer_pdf = f"https://link.springer.com/content/pdf/{doi}.pdf"
+            _record_oa_candidate(springer_pdf)
+            oa_direct_pdfs.append(springer_pdf)
+        for location in locations:
+            if location.get("is_oa"):
+                is_oa = True
+                if pdf_u := location.get("pdf_url"):
+                    _record_oa_candidate(pdf_u)
+                    oa_direct_pdfs.append(pdf_u)
+                for derived in _derived_pdf_urls(location.get("landing_page_url")):
+                    _record_oa_candidate(derived)
+                    oa_direct_pdfs.append(derived)
+        # 高速出版商 OA 直链（Springer/Cambridge/MDPI/Frontiers 等）优先于易慢速的 arXiv，
+        # 容易触发 Cloudflare 校验的出版商主域排最后。
+        def _pdf_priority(u: str) -> int:
+            host = (urlsplit(u).hostname or "").casefold()
+            if host in _CHALLENGE_PRONE_HOSTS and host != "link.springer.com":
+                return 2
+            if host.endswith("arxiv.org"):
+                return 1
+            return 0
+        for pdf_u in sorted(dict.fromkeys(oa_direct_pdfs), key=_pdf_priority):
+            if result := await attempt(pdf_u):
+                return result
+        for location in locations:
+            if location.get("is_oa"):
+                land_u = location.get("landing_page_url")
+                if not pmcid and land_u and (match := re.search(r"\b(PMC\d+)\b", land_u, re.I)):
+                    pmcid = match.group(1).upper()
+                _record_oa_candidate(land_u)
+                if result := await attempt(land_u, landing=True):
+                    return result
+
+        if doi:
+            # 3) Unpaywall API: 补充 OpenAlex 尚未收录或滞后的出版商/机构库 OA PDF。
+            try:
+                upw = await client.get(
+                    "https://api.unpaywall.org/v2/" + quote(doi, safe="/"),
+                    params={"email": _UNPAYWALL_EMAIL},
+                    timeout=10,
+                )
+                if upw.status_code == 200:
+                    upw_data = upw.json() or {}
+                    if upw_data.get("is_oa"):
+                        is_oa = True
+                        if oa_status in {"unknown", "closed"}:
+                            oa_status = upw_data.get("oa_status") or "oa"
+                    upw_locs = []
+                    if best := upw_data.get("best_oa_location"):
+                        upw_locs.append(best)
+                    upw_locs.extend(upw_data.get("oa_locations") or [])
+                    for loc in upw_locs:
+                        if not isinstance(loc, dict):
+                            continue
+                        for pdf_u in dict.fromkeys(
+                            [loc.get("url_for_pdf")] + _derived_pdf_urls(loc.get("url_for_landing_page"))
+                        ):
+                            _record_oa_candidate(pdf_u)
+                            if result := await attempt(pdf_u):
+                                return result
+                    for loc in upw_locs:
+                        if not isinstance(loc, dict):
+                            continue
+                        land_u = loc.get("url_for_landing_page")
+                        if not pmcid and land_u and (match := re.search(r"\b(PMC\d+)\b", land_u, re.I)):
+                            pmcid = match.group(1).upper()
+                        _record_oa_candidate(land_u)
+                        if result := await attempt(land_u, landing=True):
+                            return result
+            except (httpx.HTTPError, ValueError):
+                pass
+
+            # 4) Semantic Scholar Graph API: 直接给出 openAccessPdf 与 ArXiv / PMC ID。
+            try:
+                s2 = await client.get(
+                    "https://api.semanticscholar.org/graph/v1/paper/DOI:" + quote(doi, safe="/"),
+                    params={"fields": "openAccessPdf,externalIds"},
+                    timeout=10,
+                )
+                if s2.status_code == 200:
+                    s2_data = s2.json() or {}
+                    ext_ids = s2_data.get("externalIds") or {}
+                    if ext_ids.get("PubMedCentral") and not pmcid:
+                        raw_pmc = str(ext_ids["PubMedCentral"]).strip()
+                        pmcid = raw_pmc.upper() if raw_pmc.upper().startswith("PMC") else f"PMC{raw_pmc}"
+                    if arxiv_id := ext_ids.get("ArXiv"):
+                        arxiv_pdf = f"https://arxiv.org/pdf/{str(arxiv_id).strip()}.pdf"
+                        is_oa = True
+                        if oa_status in {"unknown", "closed"}:
+                            oa_status = "green"
+                        _record_oa_candidate(arxiv_pdf)
+                        if result := await attempt(arxiv_pdf):
+                            return result
+                    oa_pdf = (s2_data.get("openAccessPdf") or {}).get("url")
+                    if oa_pdf:
+                        is_oa = True
+                        if oa_status in {"unknown", "closed"}:
+                            oa_status = "oa"
+                        _record_oa_candidate(oa_pdf)
+                        if result := await attempt(oa_pdf):
+                            return result
+                        if result := await attempt(oa_pdf, landing=True):
+                            return result
+            except (httpx.HTTPError, ValueError):
+                pass
+
+            # 5) Official Europe PMC REST API: discovers OA PMCID & repository PDF/HTML links by exact DOI.
             try:
                 epmc = await client.get(
                     "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
@@ -417,6 +663,7 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                         if u.get("availabilityCode") == "OA" and u.get("documentStyle") == "html" and u.get("url")
                     ]
                     if pmcid and item.get("inPMC") == "Y":
+                        oa_pdf_urls.insert(0, f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmcid}&blobtype=pdf")
                         oa_html_urls.append(f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/")
                     for u in dict.fromkeys(oa_pdf_urls):
                         _record_oa_candidate(u)
@@ -430,7 +677,14 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
             except (httpx.HTTPError, ValueError):
                 pass
 
-            # OSTI exposes accepted manuscripts and publisher copies by exact DOI.
+            # 6) 若任一上游已查出 PMCID，补试 Europe PMC 官方 PDF 渲染直链。
+            if pmcid:
+                epmc_render = f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmcid}&blobtype=pdf"
+                _record_oa_candidate(epmc_render)
+                if result := await attempt(epmc_render):
+                    return result
+
+            # 7) OSTI exposes accepted manuscripts and publisher copies by exact DOI.
             try:
                 response = await client.get("https://www.osti.gov/api/v1/records",
                                             params={"doi": doi}, timeout=5)
@@ -446,8 +700,25 @@ async def resolve_full_text(title: str, output_path: str | None = None, doi: str
                                 return result
             except (httpx.HTTPError, ValueError):
                 pass
-        else:
-            oa_lookup = "doi_missing"
+
+            # 8) Crossref metadata PDF links (publisher-declared direct PDF / TDM URLs).
+            try:
+                cr = await client.get(
+                    "https://api.crossref.org/works/" + quote(doi, safe="/"),
+                    timeout=8,
+                )
+                if cr.status_code == 200:
+                    cr_links = ((cr.json() or {}).get("message") or {}).get("link") or []
+                    for link in cr_links:
+                        if not isinstance(link, dict):
+                            continue
+                        ctype = (link.get("content-type") or "").lower()
+                        href = link.get("URL") or ""
+                        if href and ("pdf" in ctype or _PDF_URL_RE.search(href)):
+                            if result := await attempt(href):
+                                return result
+            except (httpx.HTTPError, ValueError):
+                pass
     if is_oa or oa_candidate_urls:
         # 有明确开放获取候选但没下到，单独归类，避免被更早的出版社拦截掩盖。
         classification = "oa_download_failed"
@@ -475,24 +746,82 @@ async def article_links(page, publisher=False):
         metadata = await page.locator(
             'meta[name="citation_pdf_url" i], link[type="application/pdf"], '
             'a[href$=".pdf" i], a[href*="/pdfft" i], a[href*="/pdf?" i], a[href$="/pdf" i], '
+            'a[href*="/pdfdirect/" i], a[href*="/epdf/" i], a[href*="/stamp/stamp.jsp" i], '
+            'a[href*="type=printable" i], '
             # DSpace 7（/server/api/core/bitstreams/<uuid>/content）、Pure、Worktribe 等
             # 机构库的下载形态：链接不一定以 .pdf 结尾。
             'a[href*="/bitstream" i], a[href*="/download" i], a[href*="download=1" i]'
         ).evaluate_all(
             "tags => tags.map(tag => tag.getAttribute('content') || tag.getAttribute('href'))"
         )
+        # 嵌入式 PDF 壳页（IEEE stamp.jsp、部分机构库与在线阅读器）把真实 PDF 放在 iframe/embed/object 里。
+        embedded = await page.locator(
+            'iframe[src], embed[src], object[data]'
+        ).evaluate_all(
+            """tags => tags.map(tag => ({
+                src: tag.getAttribute('src') || tag.getAttribute('data') || '',
+                type: (tag.getAttribute('type') || '').toLowerCase()
+            }))"""
+        )
+        embed_urls = [
+            item["src"] for item in embedded
+            if item.get("src") and not item["src"].startswith(("javascript:", "about:", "data:"))
+            and ("pdf" in item.get("type", "") or _PDF_URL_RE.search(item["src"]))
+        ]
         pattern = r"\b(?:PDF|Download article|View PDF|Download PDF|Download full text)\b|下载全文|PDF下载"
-    else:
-        # Linked papers elsewhere on the page have their own full-text links.
-        scope = page.locator("app-full-record-links")
-        metadata = []
-        pattern = (r"^Full Text$|Full Text (?:at|from) Publisher|View at Publisher|Publisher Full Text|"
-                   r"Full Text Options|Find It|View PDF|Download PDF|Free Full Text")
-    urls = await scope.get_by_role("link", name=re.compile(pattern, re.I)).evaluate_all(
-        "links => links.map(link => link.getAttribute('href'))"
+        urls = await scope.get_by_role("link", name=re.compile(pattern, re.I)).evaluate_all(
+            "links => links.map(link => link.getAttribute('href'))"
+        )
+        raw_targets = []
+        for link in metadata + embed_urls + urls:
+            if not link or link.startswith("#"):
+                continue
+            resolved = urljoin(page.url, link)
+            raw_targets.extend(_derived_pdf_urls(resolved))
+            raw_targets.append(resolved)
+        return list(dict.fromkeys(url for url in raw_targets if urlsplit(url).scheme == "https"))
+
+    # WoS 详情页：除 app-full-record-links 外，Angular Material 展开的 Full Text Options 菜单
+    # 渲染在 .cdk-overlay-pane 下，必须一并采集；免费/开放/机构库入口优先排在普通出版商前。
+    pattern = re.compile(
+        r"^Full Text$|Full Text (?:at|from) Publisher|View at Publisher|Publisher Full Text|"
+        r"Full Text Options|Find It|View PDF|Download PDF|Free Full Text|"
+        r"Free (?:Published|Accepted|Submitted) Article|View Free Full Text|PubMed Central|"
+        r"Open Access|Repository",
+        re.I,
     )
-    targets = [urljoin(page.url, link) for link in metadata + urls if link and not link.startswith("#")]
-    return list(dict.fromkeys(url for url in targets if urlsplit(url).scheme == "https"))
+    entries = await page.evaluate("""() => {
+        const scopes = [
+            ...document.querySelectorAll('app-full-record-links'),
+            ...document.querySelectorAll('.cdk-overlay-pane'),
+        ];
+        const out = [];
+        for (const root of scopes) {
+            for (const a of root.querySelectorAll('a[href]')) {
+                const href = (a.getAttribute('href') || '').trim();
+                const text = (a.innerText || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                if (href && !href.startsWith('#') && !href.startsWith('javascript:')) {
+                    out.push({href, text});
+                }
+            }
+        }
+        return out;
+    }""")
+    free_targets: list[str] = []
+    other_targets: list[str] = []
+    for item in entries:
+        text = item.get("text") or ""
+        href = item.get("href") or ""
+        if not pattern.search(text) and not _PDF_URL_RE.search(href):
+            continue
+        resolved = urljoin(page.url, href)
+        if urlsplit(resolved).scheme != "https":
+            continue
+        if _FREE_LINK_HINT_RE.search(text) or _FREE_LINK_HINT_RE.search(resolved):
+            free_targets.append(resolved)
+        else:
+            other_targets.append(resolved)
+    return list(dict.fromkeys(free_targets + other_targets))
 
 
 async def _is_challenge_page(tab) -> bool:
@@ -682,6 +1011,53 @@ async def save_pdf(page, record, destination, doi):
         finally:
             await response.dispose()
 
+    async def _download_via_tab(tab, pdf_url, referer):
+        """当 page.request.get 遇到 401/403/429 或 PDF 壳页（如 IEEE stamp.jsp）时，用真实浏览器标签页接管下载。"""
+        nonlocal challenge_blocked
+        host = urlsplit(pdf_url).hostname or ""
+        reason, blocked_host = _skip_blocked_host(pdf_url, challenged_hosts, redirect_hosts)
+        if reason:
+            attempts.append({"host": host, "url": pdf_url[:160], "result": reason,
+                             "redirect_host": blocked_host})
+            return None
+        try:
+            async with tab.expect_download(timeout=15000) as pending:
+                try:
+                    await tab.goto(pdf_url, referer=referer, wait_until="domcontentloaded", timeout=15000)
+                except BrowserError:
+                    # 浏览器触发附件下载时 goto 常抛出 "Download is starting"，属于正常现象。
+                    pass
+            download = await pending.value
+            with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
+                tmp_file = Path(staging) / "downloaded.pdf"
+                await download.save_as(tmp_file)
+                data = tmp_file.read_bytes()
+            if len(data) <= MAX_PDF_BYTES and save_verified_pdf(data, record["title"], doi, destination):
+                attempts.append({"host": host, "url": pdf_url[:160], "result": "verified_via_browser_download"})
+                return {"full_text_status": "verified", "pdf_path": str(destination),
+                        "full_text_url": download.url or pdf_url, "publisher_attempts": attempts}
+            attempts.append({"host": host, "url": pdf_url[:160], "result": "pdf_identity_unverified"})
+            return None
+        except BrowserTimeout:
+            # 没有直接触发文件下载：可能是 HTML PDF 壳页（如 IEEE stamp.jsp 含 iframe）或人机校验页。
+            final_host = urlsplit(tab.url).hostname or host
+            if final_host != host:
+                redirect_hosts[host] = final_host
+            if await _is_challenge_page(tab):
+                challenge_blocked = True
+                challenged_hosts.add(final_host)
+                attempts.append({"host": final_host, "url": tab.url[:160], "result": "bot_challenge_blocked"})
+                return None
+            for nested_url in (await article_links(tab, publisher=True))[:3]:
+                if nested_url == pdf_url or nested_url in tried:
+                    continue
+                found, _ = await fetch(nested_url, tab.url)
+                if found:
+                    return found
+        except BrowserError:
+            pass
+        return None
+
     async def inspect_in_tab(article_url, referer):
         nonlocal challenge_blocked
         key = article_url.split("#", 1)[0]
@@ -711,10 +1087,13 @@ async def save_pdf(page, record, destination, doi):
                 attempts.append({"host": final_host, "url": tab.url[:160],
                                  "result": "bot_challenge_blocked"})
                 return None
-            for pdf_url in (await article_links(tab, publisher=True))[:4]:
-                result, _ = await fetch(pdf_url, tab.url)
+            for pdf_url in (await article_links(tab, publisher=True))[:6]:
+                result, fallback_url = await fetch(pdf_url, tab.url)
                 if result:
                     return result
+                if fallback_url and urlsplit(fallback_url).scheme == "https":
+                    if found := await _download_via_tab(tab, fallback_url, tab.url):
+                        return found
         except BrowserError:
             attempts.append({"host": urlsplit(article_url).hostname, "result": "navigation_failed"})
         finally:
@@ -725,17 +1104,25 @@ async def save_pdf(page, record, destination, doi):
                     pass
         return None
 
-    urls = (await article_links(page))[:3]
-    if not urls:
+    urls = await article_links(page)
+    # 即使主区域已有出版商链接，也展开 Full Text Options 菜单以捕获隐藏的免费/机构库/PMC 入口。
+    try:
         menu = page.locator("app-full-record-links").get_by_role(
-            "button", name=re.compile(r"^(?:Full Text|Full Text Options)$", re.I)
+            "button", name=re.compile(r"^(?:Full Text|Full Text Options|Free Full Text|View Full Text)$", re.I)
         ).first
         if await menu.count():
             try:
                 await menu.click(timeout=4000)
-                urls = (await article_links(page))[:3]
-            except BrowserError:
-                pass
+                await asyncio.sleep(0.3)
+                urls = list(dict.fromkeys(await article_links(page) + urls))
+            finally:
+                try:
+                    await page.keyboard.press("Escape")
+                except Exception:
+                    pass
+    except (BrowserError, TypeError, AttributeError):
+        pass
+    urls = urls[:6]
     if doi:
         urls.append("https://doi.org/" + quote(doi, safe="/"))
     for url in dict.fromkeys(urls):
@@ -750,13 +1137,12 @@ async def save_pdf(page, record, destination, doi):
     result = await resolve_full_text(record["title"], str(destination), doi)
     if result.get("full_text_status") != "verified":
         # 在已认证的浏览器上下文里再试几个没试过的 OA 候选；被拦过的站点直接跳过，
-        # 机构库落地页优先于出版商 DOI 入口（后者常常只是另一堵 Cloudflare 墙）。
+        # 机构库/arXiv/Europe PMC 优先于容易触发人机校验的出版商主域。
         candidates = [u for u in (result.get("oa_candidate_urls") or [])
                       if u and u not in tried and urlsplit(u).scheme == "https"
                       and (urlsplit(u).hostname or "") not in challenged_hosts]
-        candidates.sort(key=lambda u: (urlsplit(u).hostname or "").startswith(
-            ("www.sciencedirect.com", "doi.org", "www.tandfonline.com", "link.springer.com")))
-        for candidate in candidates[:4]:
+        candidates.sort(key=lambda u: (urlsplit(u).hostname or "").casefold() in _CHALLENGE_PRONE_HOSTS)
+        for candidate in candidates[:6]:
             found, landing_url = await fetch(candidate, page.url)
             if found:
                 return found

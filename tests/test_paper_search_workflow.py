@@ -279,7 +279,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                 ]}
             return {"status": "access_denied"}
 
-        with patch.object(workflow, "connect", connection), patch.object(workflow, "invoke", fake_invoke):
+        with (patch.object(workflow, "hidden_desktop_blocker", return_value=None),
+              patch.object(workflow, "connect", connection),
+              patch.object(workflow, "invoke", fake_invoke)):
             await workflow.search_provider("cnki", {"server": "test", "operations": {}},
                                            None, None, plan, state, lambda: None)
 
@@ -568,7 +570,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             "verification_window_opened": False,
         })
         wait_mock = AsyncMock(return_value=True)
-        with (patch.object(workflow, "connect", connection),
+        with (patch.object(workflow, "hidden_desktop_blocker", return_value=None),
+              patch.object(workflow, "connect", connection),
               patch.object(workflow, "invoke", invoke),
               patch.object(workflow, "wait_for_cnki_verification", wait_mock)):
             await workflow.search_provider("cnki", {"server": "cnki-local", "operations": {}},
@@ -1344,3 +1347,309 @@ class ChainReviewTests(unittest.IsolatedAsyncioTestCase):
             async with provider.connect("cnki-local", None, None) as client:
                 self.assertIsInstance(client, FakeSession)
         self.assertEqual(calls, ["http", "stdio"])
+
+
+class WosDownloadPathTests(unittest.IsolatedAsyncioTestCase):
+    """验证补全后的 WoS 下载路径：overlay 菜单、嵌入式 PDF、多源 OA 与封面页核验。"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+
+    def _make_pdf(self, pages: list[str]) -> bytes:
+        with pymupdf.open() as doc:
+            for text in pages:
+                doc.new_page().insert_text((30, 50), text)
+            return doc.tobytes()
+
+    def test_article_pdf_links_parses_iframe_ieee_plos_and_wiley(self):
+        import wos_delivery
+
+        html = """
+        <html><body>
+          <a href="/stamp/stamp.jsp?tp=&amp;arnumber=10123456">PDF</a>
+          <iframe src="https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&amp;arnumber=10123456"></iframe>
+          <a href="/plosone/article/file?id=10.1371/journal.pone.0123456&amp;type=printable">Download PDF</a>
+          <a href="https://arxiv.org/pdf/2401.99999.pdf">Ref</a>
+        </body></html>
+        """
+        parser = wos_delivery.ArticlePDFLinks("https://ieeexplore.ieee.org/document/10123456")
+        parser.feed(html)
+        self.assertIn("https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&arnumber=10123456", parser.links)
+        self.assertTrue(any("stamp.jsp" in u for u in parser.body_links))
+        self.assertTrue(any("type=printable" in u for u in parser.body_links))
+        self.assertEqual(parser.external_links, ["https://arxiv.org/pdf/2401.99999.pdf"])
+
+        self.assertEqual(
+            wos_delivery._derived_pdf_urls("https://arxiv.org/abs/2501.01234v2"),
+            ["https://arxiv.org/pdf/2501.01234v2.pdf"],
+        )
+        self.assertEqual(
+            wos_delivery._derived_pdf_urls("https://onlinelibrary.wiley.com/doi/full/10.1002/advs.202400001"),
+            ["https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/advs.202400001"],
+        )
+        self.assertEqual(
+            wos_delivery._derived_pdf_urls("https://link.springer.com/article/10.1007/s10462-025-11322-7"),
+            ["https://link.springer.com/content/pdf/10.1007/s10462-025-11322-7.pdf"],
+        )
+        self.assertEqual(
+            wos_delivery._derived_pdf_urls("https://www.nature.com/articles/s41586-024-00001-0"),
+            ["https://www.nature.com/articles/s41586-024-00001-0.pdf"],
+        )
+        self.assertEqual(
+            wos_delivery._derived_pdf_urls("https://www.frontiersin.org/articles/10.3389/fphy.2024.12345/full"),
+            ["https://www.frontiersin.org/articles/10.3389/fphy.2024.12345/pdf"],
+        )
+
+    def test_pdf_matches_second_page_cover_sheet_and_soft_hyphen(self):
+        import wos_delivery
+
+        pdf_bytes = self._make_pdf([
+            "Institutional Repository Cover Sheet\nDeposited version",
+            "Quantum-Enhanced Algo\u00adrithms for Lattice Optimization\nDOI: 10.1000/test.2025",
+        ])
+        self.assertTrue(wos_delivery.pdf_matches(
+            pdf_bytes, "Quantum-Enhanced Algorithms for Lattice Optimization", "10.1000/test.2025",
+        ))
+        self.assertTrue(wos_delivery.pdf_matches(
+            pdf_bytes, "Quantum-Enhanced Algorithms for Lattice Optimization", None,
+        ))
+        self.assertIn("oa_download_failed", delivery.ACCESS_CLASSIFICATION_LABELS)
+
+    async def test_wos_article_links_reads_overlay_and_prioritizes_free_links(self):
+        import wos_delivery
+
+        page = Mock()
+        page.url = "https://www.webofscience.com/wos/woscc/full-record/WOS:001"
+        page.evaluate = AsyncMock(return_value=[
+            {"href": "https://www.sciencedirect.com/science/article/pii/S1", "text": "Full Text at Publisher"},
+            {"href": "https://repo.example.edu/bitstreams/abc/download", "text": "Free Published Article from Repository"},
+            {"href": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12345/", "text": "PubMed Central"},
+            {"href": "https://www.webofscience.com/help", "text": "Help"},
+        ])
+        links = await wos_delivery.article_links(page, publisher=False)
+        self.assertEqual(links[0], "https://repo.example.edu/bitstreams/abc/download")
+        self.assertEqual(links[1], "https://pmc.ncbi.nlm.nih.gov/articles/PMC12345/")
+        self.assertEqual(links[2], "https://www.sciencedirect.com/science/article/pii/S1")
+        self.assertEqual(len(links), 3)
+
+    async def test_resolve_full_text_arxiv_doi_and_unpaywall_and_title_fallback(self):
+        import httpx
+        import wos_delivery
+
+        title = "Direct ArXiv Resolution Test"
+        pdf_bytes = self._make_pdf([f"{title}\n10.48550/arXiv.2501.00001"])
+        seen_urls = []
+
+        def make_client(routes):
+            class FakeResp:
+                def __init__(self, status=404, headers=None, body=b"", json_data=None, url=""):
+                    self.status_code = status
+                    self.is_error = status >= 400
+                    self.headers = headers or {}
+                    self._body = body
+                    self._json = json_data
+                    self.url = url
+                    self.encoding = "utf-8"
+
+                def raise_for_status(self):
+                    if self.is_error:
+                        req = httpx.Request("GET", self.url or "https://example.invalid")
+                        raise httpx.HTTPStatusError("err", request=req, response=httpx.Response(self.status_code, request=req))
+
+                def json(self):
+                    return self._json
+
+                async def aiter_bytes(self):
+                    if self._body:
+                        yield self._body
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *exc):
+                    return False
+
+            class FakeClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *exc):
+                    return False
+
+                def stream(self, method, url, **kwargs):
+                    seen_urls.append(url)
+                    return routes.get(url, FakeResp(404, url=url))
+
+                async def get(self, url, params=None, **kwargs):
+                    seen_urls.append(url)
+                    for key, resp in routes.items():
+                        if url.startswith(key):
+                            return resp
+                    return FakeResp(404, url=url)
+
+            return FakeClient, FakeResp
+
+        # 1) arXiv DOI 直接命中，无需查 OpenAlex
+        FakeClient, FakeResp = make_client({})
+        routes = {
+            "https://arxiv.org/pdf/2501.00001.pdf": FakeResp(
+                200, {"content-type": "application/pdf"}, pdf_bytes,
+                url="https://arxiv.org/pdf/2501.00001.pdf",
+            ),
+        }
+        FakeClient, _ = make_client(routes)
+        with patch.object(wos_delivery.httpx, "AsyncClient", FakeClient):
+            res = await wos_delivery.resolve_full_text(
+                title, doi="10.48550/arXiv.2501.00001", output_dir=str(self.folder / "case1"),
+            )
+        self.assertEqual(res["full_text_status"], "verified")
+        self.assertEqual(res["full_text_url"], "https://arxiv.org/pdf/2501.00001.pdf")
+
+        # 2) OpenAlex 无 OA，Unpaywall 命中 PDF
+        t2 = "Unpaywall Fallback Paper"
+        pdf2 = self._make_pdf([f"{t2}\n10.1234/upw.1"])
+        routes2 = {
+            "https://api.openalex.org/works/https://doi.org/": FakeResp(
+                200, json_data={"open_access": {"is_oa": False}, "locations": []},
+                url="https://api.openalex.org/works/https://doi.org/10.1234/upw.1",
+            ),
+            "https://api.unpaywall.org/v2/": FakeResp(
+                200, json_data={
+                    "is_oa": True, "oa_status": "green",
+                    "best_oa_location": {"url_for_pdf": "https://repo.example.org/upw.pdf"},
+                },
+                url="https://api.unpaywall.org/v2/10.1234/upw.1",
+            ),
+            "https://repo.example.org/upw.pdf": FakeResp(
+                200, {"content-type": "application/pdf"}, pdf2,
+                url="https://repo.example.org/upw.pdf",
+            ),
+        }
+        FakeClient2, _ = make_client(routes2)
+        with patch.object(wos_delivery.httpx, "AsyncClient", FakeClient2):
+            res2 = await wos_delivery.resolve_full_text(
+                t2, doi="10.1234/upw.1", output_dir=str(self.folder / "case2"),
+            )
+        self.assertEqual(res2["full_text_status"], "verified")
+        self.assertEqual(res2["full_text_url"], "https://repo.example.org/upw.pdf")
+
+        # 3) 无 DOI 时通过 OpenAlex 精确题名匹配拿到 Europe PMC ptpmcrender PDF
+        t3 = "Title Only OpenAlex PMC Paper"
+        pdf3 = self._make_pdf([t3])
+        routes3 = {
+            "https://api.openalex.org/works": FakeResp(
+                200, json_data={
+                    "results": [{
+                        "title": t3,
+                        "doi": "https://doi.org/10.1234/pmc.3",
+                        "ids": {"pmcid": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9999999"},
+                        "open_access": {"is_oa": True, "oa_status": "green"},
+                        "locations": [],
+                    }]
+                },
+                url="https://api.openalex.org/works",
+            ),
+            "https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC9999999&blobtype=pdf": FakeResp(
+                200, {"content-type": "application/pdf"}, pdf3,
+                url="https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC9999999&blobtype=pdf",
+            ),
+        }
+        FakeClient3, _ = make_client(routes3)
+        with patch.object(wos_delivery.httpx, "AsyncClient", FakeClient3):
+            res3 = await wos_delivery.resolve_full_text(
+                t3, doi=None, output_dir=str(self.folder / "case3"),
+            )
+        self.assertEqual(res3["full_text_status"], "verified")
+        self.assertIn("PMC9999999", res3["full_text_url"])
+
+    def test_preprint_title_variant_verification_and_cnki_or_fallback_guard(self):
+        import wos_delivery
+        from cnki.search import _basic_query_from_professional
+
+        # 1) arXiv 预印本标题比正式刊多出 "is all you need"：应通过核验
+        preprint_pdf = self._make_pdf([
+            "RESPECTING CAUSALITY IS ALL YOU NEED FOR TRAINING\n"
+            "PHYSICS-INFORMED NEURAL NETWORKS\nSifan Wang, Paris Perdikaris\nABSTRACT",
+        ])
+        self.assertTrue(wos_delivery.pdf_matches(
+            preprint_pdf,
+            "Respecting causality for training physics-informed neural networks",
+            "10.1016/j.cma.2024.116813",
+        ))
+        # 无关论文不得误通过
+        unrelated_pdf = self._make_pdf([
+            "Deep Reinforcement Learning for Autonomous Quadrotor Racing\nABSTRACT",
+        ])
+        self.assertFalse(wos_delivery.pdf_matches(
+            unrelated_pdf,
+            "Respecting causality for training physics-informed neural networks",
+            "10.1016/j.cma.2024.116813",
+        ))
+        # arXiv URL 规范去重键
+        self.assertEqual(
+            wos_delivery._canonical_attempt_key("https://arxiv.org/pdf/2203.07404"),
+            wos_delivery._canonical_attempt_key("https://arxiv.org/pdf/2203.07404.pdf"),
+        )
+        # 2) CNKI 专业检索降级：纯 AND 的 SU 子句可降级，含 OR/NOT/括号必须拒绝降级
+        self.assertEqual(
+            _basic_query_from_professional("SU='物理信息神经网络' and SU='流体力学'"),
+            "物理信息神经网络 流体力学",
+        )
+        self.assertIsNone(
+            _basic_query_from_professional("SU='物理信息神经网络' and (SU='流体力学' or SU='湍流')")
+        )
+        self.assertIsNone(
+            _basic_query_from_professional("SU='物理信息神经网络' not SU='综述'")
+        )
+
+    async def test_reserve_with_doi_still_promoted_when_wos_browser_paused(self):
+        # 当 wos 浏览器处于 paused（如机构登录待办），但备选论文带有 DOI 时，仍应允许走公开 OA 路径下载转正。
+        url1 = "https://www.webofscience.com/wos/woscc/full-record/WOS:000001"
+        url2 = "https://www.webofscience.com/wos/woscc/full-record/WOS:000002"
+        p1 = {
+            "title": "Primary Paywalled Paper", "year": 2025, "source": "J1", "type_label": "Article",
+            "authors": ["A"], "item_type": "journalArticle", "directions": ["d1"],
+            "database_urls": {"wos": url1}, "url": url1,
+        }
+        p2 = {
+            "title": "Reserve OA Paper With DOI", "year": 2025, "source": "J2", "type_label": "Article",
+            "authors": ["B"], "item_type": "journalArticle", "directions": ["d1"],
+            "database_urls": {"wos": url2}, "url": url2, "doi": "10.1007/s10915-025-00001-x",
+        }
+        report = {
+            "search": {
+                "wos": {
+                    "queries": {
+                        "q1": {
+                            "state": "pending",
+                            "result": {"status": "institutional_login_pending", "papers": [p1, p2]},
+                        }
+                    }
+                }
+            }
+        }
+        selection = {
+            "topic": "t", "question": "q", "criteria": "c", "directions": ["d1"],
+            "archive": False, "selected": [p1], "reserves": [p2],
+        }
+        seen = []
+
+        async def fake_download(paper, directory, provider_call, paused):
+            seen.append(paper["title"])
+            if paper is p1:
+                return {"status": "full_text_unavailable", "routes_checked": True}
+            directory.mkdir(parents=True, exist_ok=True)
+            out = directory / "reserve.pdf"
+            out.write_bytes(self._make_pdf([f"{paper['title']}\n{paper['doi']}"]))
+            return {"status": "verified", "path": str(out), "url": "https://link.springer.com/r.pdf"}
+
+        with patch.object(delivery, "download", fake_download):
+            await delivery.deliver(selection, report, self.folder, None, None, {}, lambda: None)
+        self.assertEqual(seen, ["Primary Paywalled Paper", "Reserve OA Paper With DOI"])
+        self.assertEqual(report["delivery_summary"]["verified_files"], 1)
+        self.assertEqual(report["delivery_summary"]["selected"], 2)

@@ -152,7 +152,14 @@ async def connect(server, project, config_path=None):
     if config.get("enabled") is False:
         raise ValueError(f"MCP service {server} is disabled")
     env = {key: os.environ[key] for key in config.get("env_vars", []) if key in os.environ}
+    # 透传父进程中的运行期调优环境变量，避免命令行设置的 PSP_PDF_TIMEOUT 等在子进程失效。
+    for key, value in os.environ.items():
+        if key.startswith(("WOS_", "CNKI_")):
+            env.setdefault(key, value)
     env.update(config.get("env", {}))
+    for key, value in os.environ.items():
+        if key.startswith(("PSP_", "UNPAYWALL_")):
+            env[key] = value
     params = StdioServerParameters(command=config["command"], args=config.get("args", []),
                                    env=env, cwd=str(launch_root / config.get("cwd", ".")))
     timeout = timedelta(seconds=config.get("tool_timeout_sec", 600))
