@@ -666,7 +666,7 @@ async def wos_search(query: str = "", field: Literal["TS", "TI", "DO", "AU", "SO
     single_ut = (
         field == "UT"
         and not rows
-        and bool(re.fullmatch(r"WOS:\d+", query.strip(), re.I))
+        and bool(re.fullmatch(r"WOS:[A-Za-z0-9]+", query.strip(), re.I))
         and not source_index
         and not document_types
         and not year_start

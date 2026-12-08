@@ -65,18 +65,20 @@ async def _wait_results_refresh(page, before, timeout: float = 2.0) -> None:
 
 
 def _basic_query_from_professional(query: str) -> str | None:
-    """把「只由 SU 子句组成」的专业检索式降级为基础检索词。
+    """把「只由 SU 子句以 AND 连接」的专业检索式降级为基础检索词。
 
     知网专业检索结果页没有「来源类别」分面（该分面只存在于总库/高级检索视图），
     因此带 source_index 的专业检索无法在结果页二次筛选。对最常见的
     ``SU='A' and SU='B'`` 形式，改用 ``A B`` 做基础检索再去勾选分面，语义最接近。
-    复合字段（TI/KY/AB 等）或含括号语法的检索式不降级，避免悄悄改变检索含义。
+    复合字段（TI/KY/AB 等）、含 OR/NOT 逻辑或括号语法的检索式不降级，避免悄悄改变检索含义。
     """
+    if re.search(r"(?i)\b(?:or|not)\b|[()]", query):
+        return None
     terms = [a or b for a, b in re.findall(r"SU\s*=\s*(?:'([^']+)'|\"([^\"]+)\")", query, flags=re.I)]
     if not terms:
         return None
     residual = re.sub(r"SU\s*=\s*(?:'[^']+'|\"[^\"]+\")", "", query, flags=re.I)
-    residual = re.sub(r"(?i)\b(?:and|or|not)\b|[()\s]", "", residual)
+    residual = re.sub(r"(?i)\band\b|\s", "", residual)
     if residual:
         return None
     return " ".join(term.strip() for term in terms if term.strip()) or None
