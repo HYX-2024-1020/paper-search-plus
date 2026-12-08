@@ -493,10 +493,10 @@ async def pause_for_verification(page):
             repeat_count += 1
             # 交互桌面下，刚离开验证页不足 2 秒的瞬时回弹（且尚未进入恢复阶段）保留窗口给人工处理；
             # 连续回跳 >= 2 次、已过 2 秒或非交互桌面时再判定死循环并关闭该页。
+            prev_path = (_verification_trace[-2].get("path") or "") if len(_verification_trace) >= 2 else ""
             if (is_interactive_desktop() and repeat_count < 2
                     and (now - left_at) < 2.0 and not _silent_after_resume
-                    and urlsplit(frame.url).path.rstrip("/") == urlsplit(getattr(page, "url", "") or "").path.rstrip("/")
-                    and "/AdvSearch" not in (_verification_trace[-2].get("path") or "")):
+                    and prev_path.rstrip("/") == "/kns8s"):
                 left_challenge = False
                 _verification_trace.append(_trace_entry("repeated_redirect_kept_for_manual", frame.url))
                 return
